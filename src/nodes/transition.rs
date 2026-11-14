@@ -22,8 +22,6 @@ pub enum TransitionKind {
     DipToBlack,
 }
 
-/// Plays `a`, then `b`, blending the last `seconds` of `a` into the first `seconds` of `b`.
-/// The result is `seconds` shorter than the two clips back to back.
 pub struct Transition {
     pub(crate) a: Box<Node>,
     pub(crate) b: Box<Node>,
@@ -32,15 +30,11 @@ pub struct Transition {
     cuda_fn: CudaFunction,
     stream: Arc<CudaStream>,
     hash: HashOutput,
-    // the last frames of `a` that haven't been shown yet
     queue: VecDeque<Frame>,
     primed: bool,
     a_done: bool,
-    // number of frames in the overlap, known once `a` has ended
     blend_total: Option<usize>,
     blend_index: usize,
-    // the pipeline: `ready` is handed out next, `on_gpu` is the frame after it.
-    // (`primed` above is about the queue of `a` frames, not about this.)
     ready: Option<Frame>,
     on_gpu: Option<GpuFrame>,
     pipeline_primed: bool,
@@ -84,8 +78,9 @@ impl Transition {
         );
         let len = a.y.len();
         let s = &self.stream;
-        let a_alpha = a.a.unwrap_or_else(|| vec![255; len]);
-        let b_alpha = b.a.unwrap_or_else(|| vec![255; len]);
+        // repeat_n has an exact length, so collecting into an Arc allocates once
+        let a_alpha = a.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
+        let b_alpha = b.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
 
         let y_a = self.pool.upload(&a.y);
         let u_a = self.pool.upload(&a.u);
@@ -143,8 +138,6 @@ impl Transition {
         return self.pool.seal(a.width, a.height, y, u, v, Some(alpha));
     }
 
-    /// Works out the next output frame and queues any GPU work it needs.
-    /// `None` when both inputs have ended.
     fn launch(&mut self) -> Option<GpuFrame> {
         if !self.a_done {
             if !self.primed {
@@ -162,7 +155,6 @@ impl Transition {
                 }
                 self.primed = true;
             }
-            // `a` is shown with a delay, so its last frames are still queued when it ends
             if !self.a_done {
                 match self.a.next_frame() {
                     Some(f) => {
@@ -224,7 +216,6 @@ impl BlankNode for Transition {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         if !self.pipeline_primed {
-            // the first call has nothing waiting, so it pays for a full frame
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
             self.pipeline_primed = true;

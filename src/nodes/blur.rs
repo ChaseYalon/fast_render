@@ -18,14 +18,13 @@ pub struct Blur {
     luma_radius: i32,
     chroma_weights: CudaSlice<f32>,
     chroma_radius: i32,
-    // the pipeline: `ready` is handed out next, `on_gpu` is the frame after it
     ready: Option<Frame>,
     on_gpu: Option<GpuFrame>,
     primed: bool,
     pool: PinnedPool,
+    scratch: [Option<(CudaSlice<u8>, CudaSlice<u8>)>; 4],
 }
 
-/// Normalized gaussian weights for offsets -radius..=radius.
 fn gaussian(sigma: f32) -> (Vec<f32>, i32) {
     let radius = (3.0 * sigma).ceil() as i32;
     let mut weights: Vec<f32> = (-radius..=radius)
@@ -60,14 +59,19 @@ impl Blur {
             ready: None,
             on_gpu: None,
             primed: false,
+            scratch: [None, None, None, None],
         };
     }
 
-    /// Queues the upload of one plane, both blur passes on it, and the download of the
-    /// result. Returns without waiting for any of it.
-    /// `chroma` planes are half as wide, so their horizontal pass uses the chroma weights.
-    fn run_plane(&mut self, plane: &[u8], w: i32, h: i32, chroma: bool) -> Plane {
+    fn run_plane(&mut self, slot: usize, plane: &[u8], w: i32, h: i32, chroma: bool) -> Plane {
         let s = &self.stream;
+        let len = plane.len();
+        if self.scratch[slot].as_ref().is_none_or(|(t, _)| t.len() != len) {
+            // the kernel writes every byte, so the buffers don't need zeroing
+            let alloc = || unsafe { s.alloc::<u8>(len) }.unwrap();
+            self.scratch[slot] = Some((alloc(), alloc()));
+        }
+        let (temp, out) = self.scratch[slot].as_mut().unwrap();
         let (h_weights, h_radius) = if chroma {
             (&self.chroma_weights, self.chroma_radius)
         } else {
@@ -75,16 +79,14 @@ impl Blur {
         };
         let (v_weights, v_radius) = (&self.luma_weights, self.luma_radius);
         let input = self.pool.upload(plane);
-        let mut temp = s.alloc_zeros::<u8>(plane.len()).unwrap();
-        let mut out = s.alloc_zeros::<u8>(plane.len()).unwrap();
-        let cfg = LaunchConfig::for_num_elems(plane.len() as u32);
+        let cfg = LaunchConfig::for_num_elems(len as u32);
         let horizontal = 1i32;
         let vertical = 0i32;
 
         let mut builder = s.launch_builder(&self.cuda_fn);
         builder
             .arg(&input)
-            .arg(&mut temp)
+            .arg(&mut *temp)
             .arg(h_weights)
             .arg(&w)
             .arg(&h)
@@ -94,8 +96,8 @@ impl Blur {
 
         let mut builder = s.launch_builder(&self.cuda_fn);
         builder
-            .arg(&temp)
-            .arg(&mut out)
+            .arg(&*temp)
+            .arg(&mut *out)
             .arg(v_weights)
             .arg(&w)
             .arg(&h)
@@ -103,23 +105,20 @@ impl Blur {
             .arg(&vertical);
         unsafe { builder.launch(cfg) }.unwrap();
 
-        let result = self.pool.download(&out);
+        let result = self.pool.download(out);
         self.pool.keep(input);
-        self.pool.keep(temp);
-        self.pool.keep(out);
         return result;
     }
 
-    /// Pulls the next input frame and sends it to the GPU. `None` when the input has ended.
     fn launch(&mut self) -> Option<GpuFrame> {
         let f = self.input.next_frame()?;
         let w = f.width as i32;
         let h = f.height as i32;
 
-        let y = self.run_plane(&f.y, w, h, false);
-        let u = self.run_plane(&f.u, w / 2, h, true);
-        let v = self.run_plane(&f.v, w / 2, h, true);
-        let a = f.a.as_ref().map(|a| self.run_plane(a, w, h, false));
+        let y = self.run_plane(0, &f.y, w, h, false);
+        let u = self.run_plane(1, &f.u, w / 2, h, true);
+        let v = self.run_plane(2, &f.v, w / 2, h, true);
+        let a = f.a.as_ref().map(|a| self.run_plane(3, a, w, h, false));
         return Some(self.pool.seal(f.width, f.height, y, u, v, a));
     }
 }

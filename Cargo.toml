@@ -8,5 +8,17 @@ cudarc = { version = "0.19.10", features = ["driver", "nvrtc", "cuda-12060"] }
 ffmpeg-next = "*" 
 itertools = "0.15.0"
 rand = "0.10.3"
+dhat = "0.3"
+
+[features]
+instrument = []
+dhat-heap = []
+
 [profile.dev]
 opt-level = 3
+debug = true
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+codegen-units = 16

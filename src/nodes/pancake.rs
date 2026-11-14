@@ -7,14 +7,12 @@ use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
 use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool};
 
-/// Layers `top` over `bottom` using their alpha planes.
 pub struct Pancake {
     pub(crate) bottom: Box<Node>,
     pub(crate) top: Box<Node>,
     hash: HashOutput,
     cuda_fn: CudaFunction,
     stream: Arc<CudaStream>,
-    // the pipeline: `ready` is handed out next, `on_gpu` is the frame after it
     ready: Option<Frame>,
     on_gpu: Option<GpuFrame>,
     primed: bool,
@@ -68,7 +66,6 @@ impl BlankNode for Pancake {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         if !self.primed {
-            // the first call has nothing waiting, so it pays for a full frame
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
             self.primed = true;
@@ -81,8 +78,6 @@ impl BlankNode for Pancake {
 }
 
 impl Pancake {
-    /// Pulls the next frame from both inputs and queues the upload, the kernel and the
-    /// download. `None` when both inputs have ended.
     fn launch(&mut self) -> Option<GpuFrame> {
         // when one input runs out, the other plays on by itself
         let (bot, top) = match (self.bottom.next_frame(), self.top.next_frame()) {
@@ -97,8 +92,8 @@ impl Pancake {
         let len = bot.y.len();
         let s = &self.stream;
 
-        let bot_a = bot.a.unwrap_or_else(|| vec![255; len]);
-        let top_a = top.a.unwrap_or_else(|| vec![255; len]);
+        let bot_a = bot.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
+        let top_a = top.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
 
         let y_bot = self.pool.upload(&bot.y);
         let u_bot = self.pool.upload(&bot.u);

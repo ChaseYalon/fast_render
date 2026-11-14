@@ -5,29 +5,35 @@ use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 use ffmpeg_next::Rational;
 use std::sync::Arc;
 pub type HashOutput = u64;
-/// Planar YUV 4:2:2, tightly packed (no stride padding).
-/// `y` is `width * height`; `u` and `v` are each `(width / 2) * height`.
-/// `a` is an optional straight (not premultiplied) alpha plane of `width * height`:
-/// 0 is transparent, 255 is opaque, and `None` means the whole frame is opaque.
 #[derive(Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    pub y: Vec<u8>,
-    pub u: Vec<u8>,
-    pub v: Vec<u8>,
-    pub a: Option<Vec<u8>>,
+    pub y: Arc<[u8]>,
+    pub u: Arc<[u8]>,
+    pub v: Arc<[u8]>,
+    pub a: Option<Arc<[u8]>>,
 }
-/// One plane of a frame whose GPU work may still be running.
+#[derive(Default)]
+pub struct Recycler(Vec<Arc<[u8]>>);
+
+impl Recycler {
+    pub fn make(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> Arc<[u8]> {
+        let free = self.0.iter().position(|p| p.len() == len && Arc::strong_count(p) == 1);
+        let i = free.unwrap_or_else(|| {
+            self.0.push(unsafe { Arc::new_zeroed_slice(len).assume_init() });
+            self.0.len() - 1
+        });
+        fill(Arc::get_mut(&mut self.0[i]).unwrap());
+        return self.0[i].clone();
+    }
+}
+
 pub enum Plane {
-    /// Already in CPU memory (a plane the node passes through untouched).
-    Host(Vec<u8>),
-    /// A pinned buffer that a download from the GPU has been queued into.
+    Host(Arc<[u8]>),
     Pinned(PinnedHostSlice<u8>),
 }
 
-/// Waits for a point in the stream when dropped. It is the first field of [`GpuFrame`], so
-/// the queued work is always finished before the buffers it uses are freed.
 struct WaitOnDrop(CudaEvent);
 
 impl Drop for WaitOnDrop {
@@ -36,10 +42,7 @@ impl Drop for WaitOnDrop {
     }
 }
 
-/// A frame a GPU node has queued (upload, kernel and download) but not collected yet.
-/// Made by [`PinnedPool::seal`], turned into a [`Frame`] by [`PinnedPool::finish`].
 pub struct GpuFrame {
-    // must stay the first field, see `WaitOnDrop`
     done: Option<WaitOnDrop>,
     width: u32,
     height: u32,
@@ -47,14 +50,11 @@ pub struct GpuFrame {
     u: Plane,
     v: Plane,
     a: Option<Plane>,
-    /// GPU buffers the queued work reads and writes.
     keep: Vec<CudaSlice<u8>>,
-    /// Pinned buffers the queued uploads read from.
     uploads: Vec<PinnedHostSlice<u8>>,
 }
 
 impl GpuFrame {
-    /// Wraps a frame that needs no GPU work, so it can wait in the same slot as one that does.
     pub fn from_host(f: Frame) -> GpuFrame {
         return GpuFrame {
             done: None,
@@ -70,19 +70,12 @@ impl GpuFrame {
     }
 }
 
-/// Moves planes to and from the GPU through pinned (page-locked) host memory. That is the
-/// only kind of host memory CUDA copies in the background, a copy to or from a plain `Vec`
-/// blocks. Each GPU node owns one pool.
-///
-/// To queue a frame: `upload` each input plane, launch the kernel, `download` each output
-/// plane, hand every GPU buffer to `keep`, then `seal`.
 pub struct PinnedPool {
     stream: Arc<CudaStream>,
-    /// Buffers that are free to reuse. Pinned memory is slow to allocate, so it is kept.
     free: Vec<PinnedHostSlice<u8>>,
-    // collected for the frame being queued, moved into it by `seal`
     keep: Vec<CudaSlice<u8>>,
     uploads: Vec<PinnedHostSlice<u8>>,
+    planes: Recycler,
 }
 
 impl PinnedPool {
@@ -92,6 +85,7 @@ impl PinnedPool {
             free: vec![],
             keep: vec![],
             uploads: vec![],
+            planes: Recycler::default(),
         };
     }
 
@@ -99,8 +93,6 @@ impl PinnedPool {
         if let Some(i) = self.free.iter().position(|b| b.len() == len) {
             return self.free.swap_remove(i);
         }
-        // flags = 0 is plain pinned memory. cudarc's `alloc_pinned` asks for write-combined
-        // memory, which is very slow for the CPU to read back.
         return unsafe {
             self.stream
                 .context()
@@ -109,8 +101,6 @@ impl PinnedPool {
         .unwrap();
     }
 
-    /// Copies `plane` into a pinned buffer and queues its upload. Returns the GPU buffer
-    /// straight away, the transfer happens in the background.
     pub fn upload(&mut self, plane: &[u8]) -> CudaSlice<u8> {
         let mut buf = self.take(plane.len());
         buf.as_mut_slice().unwrap().copy_from_slice(plane);
@@ -119,19 +109,16 @@ impl PinnedPool {
         return on_gpu;
     }
 
-    /// Queues a download of `src` into a pinned buffer. Returns straight away.
     pub fn download(&mut self, src: &CudaSlice<u8>) -> Plane {
         let mut buf = self.take(src.len());
         self.stream.memcpy_dtoh(src, &mut buf).unwrap();
         return Plane::Pinned(buf);
     }
 
-    /// Keeps a GPU buffer alive until the frame being queued has finished.
     pub fn keep(&mut self, buf: CudaSlice<u8>) {
         self.keep.push(buf);
     }
 
-    /// Bundles everything queued since the last `seal` into one frame.
     pub fn seal(
         &mut self,
         width: u32,
@@ -141,7 +128,6 @@ impl PinnedPool {
         v: Plane,
         a: Option<Plane>,
     ) -> GpuFrame {
-        // marks the point in the stream where all of this frame's work is done
         let done = self.stream.record_event(None).unwrap();
         return GpuFrame {
             done: Some(WaitOnDrop(done)),
@@ -156,8 +142,6 @@ impl PinnedPool {
         };
     }
 
-    /// Waits for whatever is left of the frame's GPU work (normally nothing) and copies
-    /// the result out of pinned memory.
     pub fn finish(&mut self, g: GpuFrame) -> Frame {
         let GpuFrame {
             done,
@@ -170,8 +154,6 @@ impl PinnedPool {
             keep,
             uploads,
         } = g;
-        // cudarc only tracks the event on a pinned buffer in multi-stream mode, so
-        // wait on our own before reading any of them
         drop(done);
         drop(keep);
         self.free.extend(uploads);
@@ -185,11 +167,12 @@ impl PinnedPool {
         };
     }
 
-    fn collect(&mut self, plane: Plane) -> Vec<u8> {
+    fn collect(&mut self, plane: Plane) -> Arc<[u8]> {
         match plane {
             Plane::Host(v) => v,
             Plane::Pinned(buf) => {
-                let v = buf.as_slice().unwrap().to_vec();
+                let src = buf.as_slice().unwrap();
+                let v = self.planes.make(src.len(), |p| p.copy_from_slice(src));
                 self.free.push(buf);
                 v
             }

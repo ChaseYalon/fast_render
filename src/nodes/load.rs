@@ -1,4 +1,4 @@
-use crate::nodes::{BlankNode, Frame, HashOutput};
+use crate::nodes::{BlankNode, Frame, HashOutput, Recycler};
 use ffmpeg::{
     Packet, Rational,
     format::{Pixel, input},
@@ -8,12 +8,14 @@ use ffmpeg::{
 };
 use ffmpeg_next as ffmpeg;
 use std::fs;
+use std::sync::Arc;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::SystemTime;
+use ffmpeg::codec::Id;
 struct Decoding {
     ictx: ffmpeg::format::context::Input,
     decoder: ffmpeg::decoder::Video,
-    scaler: Scaler,
+    scaler: Option<Scaler>,
     idx: usize,
     w: u32,
     h: u32,
@@ -24,6 +26,7 @@ pub struct Load {
     pub file_path: String,
     pub hash: HashOutput,
     state: Option<Decoding>,
+    planes: Recycler,
 }
 impl Load {
     fn open(&self) -> Decoding {
@@ -38,26 +41,38 @@ impl Load {
             "could not read the frame rate of {}",
             self.file_path
         );
+        let params = stream.parameters();
+        let name = match params.id() {
+            Id::H264 => Some("h264_cuvid"),
+            Id::HEVC => Some("hevc_cuvid"),
+            Id::AV1 => Some("av1_cuvid"),
+            Id::VP9 => Some("vp9_cuvid"),
+            Id::MPEG2VIDEO => Some("mpeg2_cuvid"),
+            _ => None,
+        };
 
-        let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).unwrap();
-        let mut decoder = ctx.decoder().video().unwrap();
+        let hw = name.and_then(ffmpeg::decoder::find_by_name).and_then(|codec| {
+            let ctx = ffmpeg::codec::context::Context::from_parameters(params.clone()).ok()?;
+            ctx.decoder().open_as(codec).ok()?.video().ok()
+        });
+        let decoder = match hw {
+            Some(d) => {
+                d
+            }
+            None => {
+                let mut ctx = ffmpeg::codec::context::Context::from_parameters(params).unwrap();
+                ctx.set_threading(ffmpeg::codec::threading::Config::kind(
+                    ffmpeg::codec::threading::Type::Frame,
+                ));
+                ctx.decoder().video().unwrap()
+            }
+        };
         let (w, h) = (decoder.width(), decoder.height());
-
-        let scaler = Scaler::get(
-            decoder.format(),
-            w,
-            h,
-            Pixel::YUV422P,
-            w,
-            h,
-            Flags::BILINEAR,
-        )
-        .unwrap();
 
         return Decoding {
             ictx,
             decoder,
-            scaler,
+            scaler: None,
             idx,
             w,
             h,
@@ -70,6 +85,7 @@ impl Load {
             file_path: path.to_string(),
             hash: 0,
             state: None,
+            planes: Recycler::default(),
         };
     }
 }
@@ -90,18 +106,22 @@ impl BlankNode for Load {
         loop {
             if s.decoder.receive_frame(&mut decoded).is_ok() {
                 let mut yuv = Video::empty();
-                s.scaler.run(&decoded, &mut yuv).unwrap();
+                let (w, h) = (s.w, s.h);
+                let scaler = s.scaler.get_or_insert_with(|| {
+                    Scaler::get(decoded.format(), w, h, Pixel::YUV422P, w, h, Flags::BILINEAR)
+                        .unwrap()
+                });
+                scaler.run(&decoded, &mut yuv).unwrap();
 
-                // rows may be padded, so copy row by row using each plane's stride
                 let cw = (s.w as usize + 1) / 2;
-                let copy_plane = |plane: usize, row_len: usize| -> Vec<u8> {
-                    let stride = yuv.stride(plane);
-                    let data = yuv.data(plane);
-                    let mut out = Vec::with_capacity(row_len * s.h as usize);
-                    for y in 0..s.h as usize {
-                        out.extend_from_slice(&data[y * stride..y * stride + row_len]);
-                    }
-                    out
+                let planes = &mut self.planes;
+                let mut copy_plane = |plane: usize, row_len: usize| -> Arc<[u8]> {
+                    let (stride, data) = (yuv.stride(plane), yuv.data(plane));
+                    planes.make(row_len * s.h as usize, |out| {
+                        for (y, row) in out.chunks_exact_mut(row_len).enumerate() {
+                            row.copy_from_slice(&data[y * stride..y * stride + row_len]);
+                        }
+                    })
                 };
                 return Some(Frame {
                     width: s.w,

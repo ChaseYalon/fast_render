@@ -75,7 +75,35 @@ fn print_stats(label: &str, times_ns: &[u128]) {
     println!("  median : {:.4} s", to_secs(median_ns));
 }
 
+#[cfg(feature = "instrument")]
+fn print_times(label: &str, o: &mut crate::nodes::output::Output, total_ns: u128) {
+    let (pull, convert, encode) = std::mem::take(&mut o.times);
+    // encoder/muxer setup and anything else run does outside the three timed stages
+    let other = total_ns.saturating_sub(pull + convert + encode);
+    println!("[Instrument] {label}");
+    for (name, ns) in [
+        ("pull (decode + nodes)", pull),
+        ("convert (to 4:2:0)", convert),
+        ("encode + mux", encode),
+        ("other", other),
+    ] {
+        println!(
+            "  {:<22} {:>9.3} s  {:>5.1} %",
+            name,
+            ns as f64 / 1e9,
+            100.0 * ns as f64 / total_ns.max(1) as f64
+        );
+    }
+}
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
 fn main() {
+    #[cfg(feature = "dhat-heap")]
+    let _profiler = dhat::Profiler::new_heap();
+    #[cfg(feature = "instrument")]
+    println!("[LOG] Instrumentation enabled");  
     let cuda_ctx = CudaContext::new(0).unwrap();
     let kernels = Kernels::new(&cuda_ctx);
     let args: Vec<String> = env::args().collect();
@@ -112,7 +140,9 @@ fn main() {
                         .duration_since(UNIX_EPOCH)
                         .expect("System time is before the Unix epoch")
                         .as_nanos();
-                    println!("[LOG] Cold Time: {}", end - start / 1e9 as u128);
+                    println!("[LOG] Cold Time: {}", (end - start) / 1e9 as u128);
+                    #[cfg(feature = "instrument")]
+                    print_times("cold run", &mut o, end - start);
                     cold_times.push(end - start);
                     o.reset(); // the first run consumed every frame; rewind the graph
 
@@ -125,7 +155,9 @@ fn main() {
                         .duration_since(UNIX_EPOCH)
                         .expect("System time is before the Unix epoch")
                         .as_nanos();
-                    println!("[LOG] Hot Time: {}", start - end / 1e9 as u128);
+                    println!("[LOG] Hot Time: {}", (end - start )/ 1e9 as u128);
+                    #[cfg(feature = "instrument")]
+                    print_times("hot run", &mut o, end - start);
                     hot_times.push(end - start)
                 } else {
                     unreachable!()
@@ -143,7 +175,11 @@ fn main() {
     let builder = GraphBuilder::new();
     let (root, _) = builder.build(text, cuda_ctx, kernels);
     if let Node::Output(mut o) = root {
+        #[cfg(feature = "instrument")]
+        let start = std::time::Instant::now();
         o.run();
+        #[cfg(feature = "instrument")]
+        print_times("run", &mut o, start.elapsed().as_nanos());
     } else {
         unreachable!()
     }

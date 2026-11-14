@@ -1,10 +1,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use crate::nodes::{BlankNode, Frame, HashOutput, Node};
 
 /// Makes everything outside a window transparent. The frame keeps its size.
 pub struct Crop {
-    // top left corner (inclusive) and bottom right corner (exclusive)
     pub(crate) left_x: usize,
     pub(crate) left_y: usize,
     pub(crate) right_x: usize,
@@ -55,9 +55,10 @@ impl BlankNode for Crop {
             let left_x = self.left_x.min(w);
             let right_x = self.right_x.min(w);
 
-            let mut alpha = f.a.take().unwrap_or_else(|| vec![255; w * h]);
+            let mut alpha = f.a.take().unwrap_or_else(|| std::iter::repeat_n(255, w * h).collect());
+            let alpha_mut = Arc::make_mut(&mut alpha);
             for row in 0..h {
-                let line = &mut alpha[row * w..(row + 1) * w];
+                let line = &mut alpha_mut[row * w..(row + 1) * w];
                 if row < self.left_y || row >= self.right_y {
                     line.fill(0);
                 } else {

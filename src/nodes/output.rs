@@ -1,6 +1,9 @@
 use crate::nodes::{BlankNode, Frame, HashOutput, Node};
 use crate::project::ProjectConfig;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+#[cfg(feature = "instrument")]
+use std::time::Instant;
 
 use ffmpeg::{
     Dictionary, Packet, Rational, codec, encoder, format,
@@ -15,8 +18,11 @@ pub struct Output {
     pub(crate) input_node: Box<Node>,
     hash: HashOutput,
     pub(crate) config: ProjectConfig,
+    #[cfg(feature = "instrument")]
+    pub times: (u128, u128, u128),
 }
 
+//these two should be GPU kernels
 /// Blends `value` over `background` by `alpha` (0 = all background, 255 = all value).
 fn blend(value: u8, background: u8, alpha: u8) -> u8 {
     let (v, b, a) = (value as u32, background as u32, alpha as u32);
@@ -38,7 +44,7 @@ fn flatten(mut f: Frame) -> Frame {
         0 => *value = background,
         _ => *value = blend(*value, background, a),
     };
-    for (y, &a) in f.y.iter_mut().zip(&alpha) {
+    for (y, &a) in Arc::make_mut(&mut f.y).iter_mut().zip(alpha.iter()) {
         apply(y, 16, a);
     }
     // each U/V sample covers two luma pixels, so use the average of their alphas
@@ -46,8 +52,8 @@ fn flatten(mut f: Frame) -> Frame {
     let chroma_w = w / 2;
     for ((alpha_row, u_row), v_row) in alpha
         .chunks_exact(w)
-        .zip(f.u.chunks_exact_mut(chroma_w))
-        .zip(f.v.chunks_exact_mut(chroma_w))
+        .zip(Arc::make_mut(&mut f.u).chunks_exact_mut(chroma_w))
+        .zip(Arc::make_mut(&mut f.v).chunks_exact_mut(chroma_w))
     {
         for ((pair, u), v) in alpha_row.chunks_exact(2).zip(u_row).zip(v_row) {
             let a = ((pair[0] as u32 + pair[1] as u32 + 1) / 2) as u8;
@@ -56,6 +62,41 @@ fn flatten(mut f: Frame) -> Frame {
         }
     }
     return f;
+}
+
+fn open_encoder(
+    codec: ffmpeg::Codec,
+    w: u32,
+    h: u32,
+    fps: Rational,
+    global_header: bool,
+) -> Result<encoder::video::Encoder, ffmpeg::Error> {
+    let mut enc = codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()?;
+    enc.set_width(w);
+    enc.set_height(h);
+    enc.set_format(Pixel::YUV420P);
+    enc.set_time_base(fps.invert());
+    enc.set_frame_rate(Some(fps));
+    if global_header {
+        enc.set_flags(codec::Flags::GLOBAL_HEADER);
+    }
+
+    let mut opts = Dictionary::new();
+    if codec.name().ends_with("_nvenc") {
+        opts.set("preset", "p5"); // p1 (fastest) .. p7 (best quality)
+        opts.set("tune", "hq");
+        opts.set("rc", "vbr");
+        opts.set("cq", "19"); // NVENC's stand-in for crf
+        opts.set("b", "0"); // without this, cq is capped by a default bitrate
+        opts.set("bf", "2");
+        opts.set("spatial-aq", "1");
+    } else {
+        opts.set("preset", "medium");
+        opts.set("crf", "18");
+    }
+    return enc.open_as_with(codec, opts);
 }
 
 impl Output {
@@ -67,38 +108,31 @@ impl Output {
 
         let (w, h) = (self.config.width, self.config.height);
         assert!(w % 2 == 0 && h % 2 == 0, "the project size must be even");
+        #[cfg(feature = "instrument")]
+        let t = Instant::now();
         let first = self.input_node.next_frame().expect("no frames");
+        #[cfg(feature = "instrument")]
+        {
+            self.times.0 += t.elapsed().as_nanos();
+        }
 
         let mut octx = format::output(&self.output_file_name).unwrap();
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
-        let codec = encoder::find_by_name("libx264")
-            .or_else(|| encoder::find(codec::Id::H264))
+        let time_base = fps.invert();
+        let (codec, mut enc) = ["h264_nvenc", "libx264"]
+            .into_iter()
+            .filter_map(encoder::find_by_name)
+            .chain(encoder::find(codec::Id::H264))
+            .find_map(|c| {
+                open_encoder(c, w, h, fps, global_header)
+                    .ok()
+                    .map(|e| (c, e))
+            })
             .ok_or(ffmpeg::Error::EncoderNotFound)
             .unwrap();
 
         let mut ost = octx.add_stream(codec).unwrap();
-        let mut enc = codec::context::Context::new_with_codec(codec)
-            .encoder()
-            .video()
-            .unwrap();
-
-        let time_base = fps.invert();
-        enc.set_width(w);
-        enc.set_height(h);
-        // Frames are 4:2:2 internally, but most players only decode 4:2:0 H.264
-        enc.set_format(Pixel::YUV420P);
-        enc.set_time_base(time_base);
-        enc.set_frame_rate(Some(fps));
-        if global_header {
-            enc.set_flags(codec::Flags::GLOBAL_HEADER);
-        }
-
-        let mut opts = Dictionary::new();
-        opts.set("preset", "medium");
-        opts.set("crf", "18");
-
-        let mut enc = enc.open_as_with(codec, opts).unwrap();
         ost.set_parameters(&enc);
         octx.write_header().unwrap();
 
@@ -121,6 +155,8 @@ impl Output {
                 w,
                 h
             );
+            #[cfg(feature = "instrument")]
+            let t = Instant::now();
             let frame = flatten(frame);
             // Copy each plane into an ffmpeg frame, respecting row stride padding
             let mut yuv = Video::new(Pixel::YUV422P, w, h);
@@ -138,17 +174,39 @@ impl Output {
             }
             let mut yuv420 = Video::empty();
             to_420.run(&yuv, &mut yuv420).unwrap();
+            #[cfg(feature = "instrument")]
+            {
+                self.times.1 += t.elapsed().as_nanos();
+            }
             yuv420.set_pts(Some(i as i64));
-
+            #[cfg(feature = "instrument")]
+            let t = Instant::now();
             enc.send_frame(&yuv420).unwrap();
             self.drain(&mut enc, &mut octx, time_base, stream_tb);
+            #[cfg(feature = "instrument")]
+            {
+                self.times.2 += t.elapsed().as_nanos();
+            }
             i += 1;
+            #[cfg(feature = "instrument")]
+            let t = Instant::now();
             next = self.input_node.next_frame();
+            #[cfg(feature = "instrument")]
+            {
+                self.times.0 += t.elapsed().as_nanos();
+            }
         }
 
+        // the encoder flushes the frames it is still holding (B-frames, lookahead) here
+        #[cfg(feature = "instrument")]
+        let t = Instant::now();
         enc.send_eof().unwrap();
         self.drain(&mut enc, &mut octx, time_base, stream_tb);
         octx.write_trailer().unwrap();
+        #[cfg(feature = "instrument")]
+        {
+            self.times.2 += t.elapsed().as_nanos();
+        }
     }
 
     fn drain(
@@ -171,6 +229,8 @@ impl Output {
             input_node: Box::new(input_node),
             hash: 0,
             config,
+            #[cfg(feature = "instrument")]
+            times: (0, 0, 0),
         };
     }
 }

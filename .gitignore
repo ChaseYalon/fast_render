@@ -6,7 +6,7 @@ target
 rustc-ice-*.txt
 /target
 temp.mp4
-
+test.vid
 *.mp4
 
 !vid1.mp4
@@ -15,3 +15,5 @@ temp.mp4
 !vid4.mp4
 !vid5.mp4
 !vid6.mp4
+
+dhat-heap.json

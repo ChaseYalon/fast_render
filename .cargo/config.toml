@@ -1,4 +1,8 @@
 [env]
-FFMPEG_DIR = "C:/VCPKG/vcpkg/installed/x64-mingw-dynamic"
+FFMPEG_DIR = "C:/VCPKG/vcpkg/installed/x64-windows"
 LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
-BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-w64-mingw32 -isystem C:/msys64/mingw64/include -isystem C:/Users/chase_qlo04cr/sideProjects/fast_render/fast_render/.cargo/stubs -isystem \"C:/Program Files/LLVM/lib/clang/23/include\" -D__X86INTRIN_H"
+CLANG_PATH = "C:/Program Files/LLVM/bin/clang.exe"
+BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-pc-windows-msvc -isystem \"C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/include\" -isystem \"C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/ucrt\" -isystem \"C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared\" -isystem \"C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um\""
+
+[build]
+rustflags = ["-C", "force-frame-pointers=yes"]
