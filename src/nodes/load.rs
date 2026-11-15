@@ -1,6 +1,10 @@
 use crate::nodes::{BlankNode, Frame, HashOutput, Recycler};
+use cudarc::driver::{
+    CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
+};
 use ffmpeg::{
     Packet, Rational,
+    ffi,
     format::{Pixel, input},
     media::Type,
     software::scaling::{context::Context as Scaler, flag::Flags},
@@ -8,10 +12,44 @@ use ffmpeg::{
 };
 use ffmpeg_next as ffmpeg;
 use std::fs;
+use std::ptr;
 use std::sync::Arc;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::SystemTime;
 use ffmpeg::codec::Id;
+
+/// An ffmpeg CUDA device on the GPU's primary context (the same one cudarc uses), so decoded
+/// frames land in memory our kernels can read.
+pub(crate) fn cuda_device() -> Option<*mut ffi::AVBufferRef> {
+    unsafe {
+        let mut opts = ptr::null_mut();
+        ffi::av_dict_set(&mut opts, c"primary_ctx".as_ptr(), c"1".as_ptr(), 0);
+        let mut dev = ptr::null_mut();
+        let ret = ffi::av_hwdevice_ctx_create(
+            &mut dev,
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+            c"0".as_ptr(),
+            opts,
+            0,
+        );
+        ffi::av_dict_free(&mut opts);
+        return if ret >= 0 { Some(dev) } else { None };
+    }
+}
+
+fn check(r: sys::CUresult) {
+    assert_eq!(r, sys::CUresult::CUDA_SUCCESS);
+}
+
+/// GPU state for turning decoded CUDA frames into host planes.
+struct GpuDownload {
+    // cuvid copies each decoded frame out on the legacy default stream
+    decoder_stream: Arc<CudaStream>,
+    decoded: CudaEvent,
+    u: CudaSlice<u8>,
+    v: CudaSlice<u8>,
+}
+
 struct Decoding {
     ictx: ffmpeg::format::context::Input,
     decoder: ffmpeg::decoder::Video,
@@ -27,7 +65,166 @@ pub struct Load {
     pub hash: HashOutput,
     state: Option<Decoding>,
     planes: Recycler,
+    cuda_fn: CudaFunction,
+    stream: Arc<CudaStream>,
+    gpu: Option<GpuDownload>,
+    // host buffers page-locked with cuMemHostRegister, so downloads into them are real DMA
+    registered: Vec<usize>,
 }
+/// Copies `rows` rows of `row_len` bytes from a frame plane, dropping stride padding.
+fn copy_plane(planes: &mut Recycler, f: &Video, plane: usize, row_len: usize, rows: usize) -> Arc<[u8]> {
+    let (stride, data) = (f.stride(plane), f.data(plane));
+    return planes.make(row_len * rows, |out| {
+        for (r, row) in out.chunks_exact_mut(row_len).enumerate() {
+            row.copy_from_slice(&data[r * stride..r * stride + row_len]);
+        }
+    });
+}
+
+/// Turns a 4:2:0 chroma plane into a 4:2:2 one by repeating each row.
+fn upsample_rows(planes: &mut Recycler, f: &Video, plane: usize, row_len: usize, rows: usize) -> Arc<[u8]> {
+    let (stride, data) = (f.stride(plane), f.data(plane));
+    return planes.make(row_len * rows, |out| {
+        for (r, row) in out.chunks_exact_mut(row_len).enumerate() {
+            let src = (r / 2) * stride;
+            row.copy_from_slice(&data[src..src + row_len]);
+        }
+    });
+}
+
+/// Converts a frame in host memory to 4:2:2 planes on the CPU.
+fn cpu_planes(
+    planes: &mut Recycler,
+    scaler: &mut Option<Scaler>,
+    f: &Video,
+    w: u32,
+    h: u32,
+) -> (Arc<[u8]>, Arc<[u8]>, Arc<[u8]>) {
+    let cw = (w as usize + 1) / 2;
+    let (wu, hu) = (w as usize, h as usize);
+    return match f.format() {
+        Pixel::NV12 => {
+            let y = copy_plane(planes, f, 0, wu, hu);
+            let (stride, data) = (f.stride(1), f.data(1));
+            let mut split = |pick: usize| {
+                planes.make(cw * hu, |out| {
+                    for (r, row) in out.chunks_exact_mut(cw).enumerate() {
+                        let src = &data[(r / 2) * stride..];
+                        for (o, uv) in row.iter_mut().zip(src.chunks_exact(2)) {
+                            *o = uv[pick];
+                        }
+                    }
+                })
+            };
+            let u = split(0);
+            let v = split(1);
+            (y, u, v)
+        }
+        Pixel::YUV420P | Pixel::YUVJ420P => (
+            copy_plane(planes, f, 0, wu, hu),
+            upsample_rows(planes, f, 1, cw, hu),
+            upsample_rows(planes, f, 2, cw, hu),
+        ),
+        Pixel::YUV422P | Pixel::YUVJ422P => (
+            copy_plane(planes, f, 0, wu, hu),
+            copy_plane(planes, f, 1, cw, hu),
+            copy_plane(planes, f, 2, cw, hu),
+        ),
+        _ => {
+            let mut yuv = Video::empty();
+            let scaler = scaler.get_or_insert_with(|| {
+                Scaler::get(f.format(), w, h, Pixel::YUV422P, w, h, Flags::BILINEAR).unwrap()
+            });
+            scaler.run(f, &mut yuv).unwrap();
+            (
+                copy_plane(planes, &yuv, 0, wu, hu),
+                copy_plane(planes, &yuv, 1, cw, hu),
+                copy_plane(planes, &yuv, 2, cw, hu),
+            )
+        }
+    };
+}
+
+/// The pixel format behind a CUDA frame.
+fn sw_format(f: &Video) -> ffi::AVPixelFormat {
+    unsafe {
+        let frames = (*f.as_ptr()).hw_frames_ctx;
+        assert!(!frames.is_null(), "a CUDA frame without a frame pool");
+        return (*((*frames).data as *const ffi::AVHWFramesContext)).sw_format;
+    }
+}
+
+/// Page-locks a host buffer the first time we see it, so copies into it are DMA instead of
+/// going through the driver's staging buffer.
+fn register(registered: &mut Vec<usize>, buf: &mut [u8]) {
+    let p = buf.as_mut_ptr() as usize;
+    if !registered.contains(&p) {
+        check(unsafe { sys::cuMemHostRegister_v2(p as *mut _, buf.len(), 0) });
+        registered.push(p);
+    }
+}
+
+/// Downloads an NV12 frame that cuvid left in GPU memory into 4:2:2 host planes: luma with one
+/// pitched copy, chroma split on the GPU first.
+fn gpu_planes(
+    planes: &mut Recycler,
+    cuda_fn: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    g: &mut GpuDownload,
+    registered: &mut Vec<usize>,
+    f: &Video,
+    w: u32,
+    h: u32,
+) -> (Arc<[u8]>, Arc<[u8]>, Arc<[u8]>) {
+    let (wu, hu) = (w as usize, h as usize);
+    let cw = (wu + 1) / 2;
+    let raw = unsafe { &*f.as_ptr() };
+    let (y_ptr, y_pitch) = (raw.data[0] as sys::CUdeviceptr, raw.linesize[0] as usize);
+    let (uv_ptr, uv_pitch) = (raw.data[1] as sys::CUdeviceptr, raw.linesize[1]);
+
+    // start only after cuvid has finished copying the frame out
+    g.decoded.record(&g.decoder_stream).unwrap();
+    stream.wait(&g.decoded).unwrap();
+    let cu_stream = stream.cu_stream();
+
+    if g.u.len() != cw * hu {
+        g.u = unsafe { stream.alloc::<u8>(cw * hu) }.unwrap();
+        g.v = unsafe { stream.alloc::<u8>(cw * hu) }.unwrap();
+    }
+    let (cw_i, h_i) = (cw as i32, h as i32);
+    let mut b = stream.launch_builder(cuda_fn);
+    b.arg(&uv_ptr).arg(&uv_pitch).arg(&cw_i).arg(&h_i).arg(&mut g.u).arg(&mut g.v);
+    unsafe { b.launch(LaunchConfig::for_num_elems((cw * hu) as u32)) }.unwrap();
+
+    let y = planes.make(wu * hu, |out| {
+        register(registered, out);
+        let mut copy: sys::CUDA_MEMCPY2D = unsafe { std::mem::zeroed() };
+        copy.srcMemoryType = sys::CUmemorytype::CU_MEMORYTYPE_DEVICE;
+        copy.srcDevice = y_ptr;
+        copy.srcPitch = y_pitch;
+        copy.dstMemoryType = sys::CUmemorytype::CU_MEMORYTYPE_HOST;
+        copy.dstHost = out.as_mut_ptr() as *mut _;
+        copy.dstPitch = wu;
+        copy.WidthInBytes = wu;
+        copy.Height = hu;
+        check(unsafe { sys::cuMemcpy2DAsync_v2(&copy, cu_stream) });
+    });
+    let mut download = |src: &CudaSlice<u8>| {
+        planes.make(cw * hu, |out| {
+            register(registered, out);
+            let (src_ptr, _sync) = src.device_ptr(stream);
+            check(unsafe {
+                sys::cuMemcpyDtoHAsync_v2(out.as_mut_ptr() as *mut _, src_ptr, out.len(), cu_stream)
+            });
+        })
+    };
+    let u = download(&g.u);
+    let v = download(&g.v);
+    // the planes are handed out next, and cuvid gets its surface back when `f` is dropped
+    stream.synchronize().unwrap();
+    return (y, u, v);
+}
+
 impl Load {
     fn open(&self) -> Decoding {
         ffmpeg::init().unwrap();
@@ -52,7 +249,11 @@ impl Load {
         };
 
         let hw = name.and_then(ffmpeg::decoder::find_by_name).and_then(|codec| {
-            let ctx = ffmpeg::codec::context::Context::from_parameters(params.clone()).ok()?;
+            let mut ctx = ffmpeg::codec::context::Context::from_parameters(params.clone()).ok()?;
+            // with a device attached, cuvid hands back frames in GPU memory instead of downloading them
+            if let Some(dev) = cuda_device() {
+                unsafe { (*ctx.as_mut_ptr()).hw_device_ctx = dev };
+            }
             ctx.decoder().open_as(codec).ok()?.video().ok()
         });
         let decoder = match hw {
@@ -80,13 +281,28 @@ impl Load {
             eof: false,
         };
     }
-    pub fn new(path: &str) -> Load {
+    pub fn new(path: &str, cuda_fn: CudaFunction, stream: Arc<CudaStream>) -> Load {
         return Load {
             file_path: path.to_string(),
             hash: 0,
             state: None,
             planes: Recycler::default(),
+            cuda_fn,
+            stream,
+            gpu: None,
+            registered: vec![],
         };
+    }
+}
+impl Drop for Load {
+    fn drop(&mut self) {
+        if self.registered.is_empty() {
+            return;
+        }
+        let _ = self.stream.context().bind_to_thread();
+        for &p in &self.registered {
+            unsafe { sys::cuMemHostUnregister(p as *mut _) };
+        }
     }
 }
 impl BlankNode for Load {
@@ -105,30 +321,43 @@ impl BlankNode for Load {
         let mut packet = Packet::empty();
         loop {
             if s.decoder.receive_frame(&mut decoded).is_ok() {
-                let mut yuv = Video::empty();
-                let (w, h) = (s.w, s.h);
-                let scaler = s.scaler.get_or_insert_with(|| {
-                    Scaler::get(decoded.format(), w, h, Pixel::YUV422P, w, h, Flags::BILINEAR)
-                        .unwrap()
-                });
-                scaler.run(&decoded, &mut yuv).unwrap();
-
-                let cw = (s.w as usize + 1) / 2;
-                let planes = &mut self.planes;
-                let mut copy_plane = |plane: usize, row_len: usize| -> Arc<[u8]> {
-                    let (stride, data) = (yuv.stride(plane), yuv.data(plane));
-                    planes.make(row_len * s.h as usize, |out| {
-                        for (y, row) in out.chunks_exact_mut(row_len).enumerate() {
-                            row.copy_from_slice(&data[y * stride..y * stride + row_len]);
+                let (y, u, v) = if decoded.format() != Pixel::CUDA {
+                    cpu_planes(&mut self.planes, &mut s.scaler, &decoded, s.w, s.h)
+                } else if sw_format(&decoded) == ffi::AVPixelFormat::AV_PIX_FMT_NV12 {
+                    let stream = &self.stream;
+                    let g = self.gpu.get_or_insert_with(|| {
+                        let ctx = stream.context();
+                        GpuDownload {
+                            decoder_stream: ctx.default_stream(),
+                            decoded: ctx.new_event(None).unwrap(),
+                            u: unsafe { stream.alloc::<u8>(0) }.unwrap(),
+                            v: unsafe { stream.alloc::<u8>(0) }.unwrap(),
                         }
-                    })
+                    });
+                    gpu_planes(
+                        &mut self.planes,
+                        &self.cuda_fn,
+                        stream,
+                        g,
+                        &mut self.registered,
+                        &decoded,
+                        s.w,
+                        s.h,
+                    )
+                } else {
+                    // e.g. 10-bit video: download as-is and convert on the CPU
+                    let mut sw = Video::empty();
+                    let ret =
+                        unsafe { ffi::av_hwframe_transfer_data(sw.as_mut_ptr(), decoded.as_ptr(), 0) };
+                    assert!(ret >= 0, "could not download a decoded frame");
+                    cpu_planes(&mut self.planes, &mut s.scaler, &sw, s.w, s.h)
                 };
                 return Some(Frame {
                     width: s.w,
                     height: s.h,
-                    y: copy_plane(0, s.w as usize),
-                    u: copy_plane(1, cw),
-                    v: copy_plane(2, cw),
+                    y,
+                    u,
+                    v,
                     a: None,
                 });
             }

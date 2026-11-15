@@ -123,7 +123,7 @@ impl Interpreter {
                 match name.as_str() {
                     "LOAD" => {
                         let Expr::Str(file) = &p["file"] else { unreachable!() };
-                        Node::Load(Load::new(file))
+                        Node::Load(Load::new(file, self.kernels.nv12_to_422.clone(), stream()))
                     }
                     "TRIM" => Node::Trim(Trim::new(
                         node("input"),
@@ -233,7 +233,13 @@ impl Interpreter {
             })
             .expect("no OUTPUT(file=..., input=...); line found");
 
-        let root = Output::new(&file, self.run_expr(input.clone(), project_config), project_config);
+        let root = Output::new(
+            &file,
+            self.run_expr(input.clone(), project_config),
+            project_config,
+            self.kernels.to_nv12.clone(),
+            self.ctx.new_stream().unwrap(),
+        );
         self.graph_root = Some(Node::Output(root));
     }
 }
