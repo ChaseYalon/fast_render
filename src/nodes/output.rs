@@ -37,7 +37,7 @@ struct GpuEncode {
 
 impl GpuEncode {
     fn new(stream: &Arc<CudaStream>, w: u32, h: u32) -> Option<GpuEncode> {
-        let dev = cuda_device()?;
+        let dev = cuda_device(stream.context())?;
         unsafe {
             let mut dev = dev;
             let mut frames = ffi::av_hwframe_ctx_alloc(dev);

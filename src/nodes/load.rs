@@ -1,6 +1,7 @@
 use crate::nodes::{BlankNode, Frame, HashOutput, Recycler};
 use cudarc::driver::{
-    CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
+    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
+    PushKernelArg, sys,
 };
 use ffmpeg::{
     Packet, Rational,
@@ -18,22 +19,24 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::SystemTime;
 use ffmpeg::codec::Id;
 
-/// An ffmpeg CUDA device on the GPU's primary context (the same one cudarc uses), so decoded
-/// frames land in memory our kernels can read.
-pub(crate) fn cuda_device() -> Option<*mut ffi::AVBufferRef> {
+/// An ffmpeg CUDA device wrapping our own context, so ffmpeg's frames live in memory our kernels
+/// can read. ffmpeg doesn't destroy a context it was handed, so cudarc keeps ownership.
+pub(crate) fn cuda_device(ctx: &CudaContext) -> Option<*mut ffi::AVBufferRef> {
     unsafe {
-        let mut opts = ptr::null_mut();
-        ffi::av_dict_set(&mut opts, c"primary_ctx".as_ptr(), c"1".as_ptr(), 0);
-        let mut dev = ptr::null_mut();
-        let ret = ffi::av_hwdevice_ctx_create(
-            &mut dev,
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-            c"0".as_ptr(),
-            opts,
-            0,
-        );
-        ffi::av_dict_free(&mut opts);
-        return if ret >= 0 { Some(dev) } else { None };
+        let mut dev = ffi::av_hwdevice_ctx_alloc(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA);
+        if dev.is_null() {
+            return None;
+        }
+        let device = (*dev).data as *mut ffi::AVHWDeviceContext;
+        let cuda = (*device).hwctx as *mut ffi::AVCUDADeviceContext;
+        (*cuda).cuda_ctx = ctx.cu_ctx() as _;
+        // ffmpeg's own work (cuvid's copy out, NVENC's reads) goes on the legacy default stream
+        (*cuda).stream = ptr::null_mut();
+        if ffi::av_hwdevice_ctx_init(dev) < 0 {
+            ffi::av_buffer_unref(&mut dev);
+            return None;
+        }
+        return Some(dev);
     }
 }
 
@@ -198,15 +201,24 @@ fn gpu_planes(
 
     let y = planes.make(wu * hu, |out| {
         register(registered, out);
-        let mut copy: sys::CUDA_MEMCPY2D = unsafe { std::mem::zeroed() };
-        copy.srcMemoryType = sys::CUmemorytype::CU_MEMORYTYPE_DEVICE;
-        copy.srcDevice = y_ptr;
-        copy.srcPitch = y_pitch;
-        copy.dstMemoryType = sys::CUmemorytype::CU_MEMORYTYPE_HOST;
-        copy.dstHost = out.as_mut_ptr() as *mut _;
-        copy.dstPitch = wu;
-        copy.WidthInBytes = wu;
-        copy.Height = hu;
+        let copy = sys::CUDA_MEMCPY2D {
+            srcXInBytes: 0,
+            srcY: 0,
+            srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+            srcHost: ptr::null(),
+            srcDevice: y_ptr,
+            srcArray: ptr::null_mut(),
+            srcPitch: y_pitch,
+            dstXInBytes: 0,
+            dstY: 0,
+            dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_HOST,
+            dstHost: out.as_mut_ptr() as *mut _,
+            dstDevice: 0,
+            dstArray: ptr::null_mut(),
+            dstPitch: wu,
+            WidthInBytes: wu,
+            Height: hu,
+        };
         check(unsafe { sys::cuMemcpy2DAsync_v2(&copy, cu_stream) });
     });
     let mut download = |src: &CudaSlice<u8>| {
@@ -251,7 +263,7 @@ impl Load {
         let hw = name.and_then(ffmpeg::decoder::find_by_name).and_then(|codec| {
             let mut ctx = ffmpeg::codec::context::Context::from_parameters(params.clone()).ok()?;
             // with a device attached, cuvid hands back frames in GPU memory instead of downloading them
-            if let Some(dev) = cuda_device() {
+            if let Some(dev) = cuda_device(self.stream.context()) {
                 unsafe { (*ctx.as_mut_ptr()).hw_device_ctx = dev };
             }
             ctx.decoder().open_as(codec).ok()?.video().ok()
