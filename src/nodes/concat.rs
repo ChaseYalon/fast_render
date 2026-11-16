@@ -1,12 +1,14 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 use ffmpeg_next::Rational;
 
 pub struct Concat {
     pub(crate) input_nodes: Vec<Node>,
     hash: HashOutput,
     current: usize,
+    time: Timings,
 }
 impl Concat {
     pub fn new(inputs: Vec<Node>) -> Concat {
@@ -14,6 +16,7 @@ impl Concat {
             input_nodes: inputs,
             hash: 0,
             current: 0,
+            time: Timings(0, 0),
         };
     }
 }
@@ -31,13 +34,25 @@ impl BlankNode for Concat {
         return first;
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let t0 = Instant::now();
+        let mut input_ms = 0;
+        let mut out = None;
         while self.current < self.input_nodes.len() {
-            if let Some(f) = self.input_nodes[self.current].next_frame() {
-                return Some(f);
+            let t1 = Instant::now();
+            let f = self.input_nodes[self.current].next_frame();
+            input_ms += t1.elapsed().as_millis() as u32;
+            if f.is_some() {
+                out = f;
+                break;
             }
             self.current += 1;
         }
-        return None;
+        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(input_ms);
+        self.time.1 += out.is_some() as u32;
+        return out;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
     fn reset(&mut self) {
         self.current = 0;

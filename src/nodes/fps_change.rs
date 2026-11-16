@@ -1,6 +1,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 use ffmpeg_next::Rational;
 
 /// Changes the frame rate by repeating or dropping frames. The clip keeps its duration.
@@ -14,6 +15,7 @@ pub struct FpsChange {
     in_read: u64,
     // the most recently read input frame
     current: Option<Frame>,
+    time: Timings,
 }
 
 impl FpsChange {
@@ -29,6 +31,7 @@ impl FpsChange {
             out_index: 0,
             in_read: 0,
             current: None,
+            time: Timings(0, 0),
         };
     }
 }
@@ -55,6 +58,8 @@ impl BlankNode for FpsChange {
         self.current = None;
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let t0 = Instant::now();
+        let mut input_ms = 0;
         let src = self.input.fps();
         // output frame n happens at n / target seconds, which is input frame floor(n * src / target)
         let wanted = self.out_index as u128
@@ -63,10 +68,19 @@ impl BlankNode for FpsChange {
             / (src.denominator() as u128 * self.target.numerator() as u128);
         // reading past frames without keeping them is what drops frames
         while (self.in_read as u128) <= wanted {
-            self.current = Some(self.input.next_frame()?);
+            let t1 = Instant::now();
+            let f = self.input.next_frame();
+            input_ms += t1.elapsed().as_millis() as u32;
+            self.current = Some(f?);
             self.in_read += 1;
         }
         self.out_index += 1;
-        return self.current.clone();
+        let out = self.current.clone();
+        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(input_ms);
+        self.time.1 += 1;
+        return out;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
 }

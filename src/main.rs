@@ -2,6 +2,7 @@ mod nodes;
 mod project;
 mod interpreter;
 mod fuzzer;
+mod optimizer;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 use cudarc::driver::{CudaContext, CudaFunction};

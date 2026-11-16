@@ -1,9 +1,10 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
+    time::Instant,
 };
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane};
+use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig};
 use ffmpeg_next::Rational;
@@ -20,6 +21,8 @@ pub struct SaturationChange {
     on_gpu: Option<GpuFrame>,
     primed: bool,
     pool: PinnedPool,
+    time: Timings,
+    input_ms: u32,
 }
 
 impl SaturationChange {
@@ -40,6 +43,8 @@ impl SaturationChange {
             ready: None,
             on_gpu: None,
             primed: false,
+            time: Timings(0, 0),
+            input_ms: 0,
         };
     }
 
@@ -65,7 +70,10 @@ impl SaturationChange {
 
     /// Pulls the next input frame and sends it to the GPU. `None` when the input has ended.
     fn launch(&mut self) -> Option<GpuFrame> {
-        let f = self.input.next_frame()?;
+        let t1 = Instant::now();
+        let f = self.input.next_frame();
+        self.input_ms += t1.elapsed().as_millis() as u32;
+        let f = f?;
         let u = self.run_plane(&f.u);
         let v = self.run_plane(&f.v);
         // saturation only touches the colour planes, so y and alpha never leave the CPU
@@ -97,15 +105,24 @@ impl BlankNode for SaturationChange {
         self.primed = false;
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let t0 = Instant::now();
+        self.input_ms = 0;
         if !self.primed {
             // the first call has nothing waiting, so it pays for a full frame
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
             self.primed = true;
         }
-        let out = self.ready.take()?; // 1. hand out the frame that is already here
-        self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
-        self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-        return Some(out);
+        let out = self.ready.take(); // 1. hand out the frame that is already here
+        if out.is_some() {
+            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
+            self.on_gpu = self.launch(); // 3. send the one after that to the GPU
+            self.time.1 += 1;
+        }
+        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        return out;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
 }

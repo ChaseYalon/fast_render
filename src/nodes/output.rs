@@ -1,10 +1,9 @@
 use crate::nodes::load::cuda_device;
-use crate::nodes::{BlankNode, Frame, HashOutput, Node};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 use crate::project::ProjectConfig;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-#[cfg(feature = "instrument")]
 use std::time::Instant;
 
 use ffmpeg::{
@@ -20,6 +19,7 @@ pub struct Output {
     pub(crate) config: ProjectConfig,
     cuda_fn: CudaFunction,
     stream: Arc<CudaStream>,
+    time: Timings,
     #[cfg(feature = "instrument")]
     pub times: (u128, u128, u128),
 }
@@ -218,16 +218,22 @@ fn open_encoder(
 
 impl Output {
     pub fn run(&mut self) {
+        let t0 = Instant::now();
+        let mut input_ms = 0;
         ffmpeg::init().unwrap();
         let fps = self.config.fps;
+        let t1 = Instant::now();
         let input_fps = self.input_node.fps();
+        input_ms += t1.elapsed().as_millis() as u32;
         assert_eq!(input_fps, fps, "the input's fps doesn't match the project's fps");
 
         let (w, h) = (self.config.width, self.config.height);
         assert!(w % 2 == 0 && h % 2 == 0, "the project size must be even");
         #[cfg(feature = "instrument")]
         let t = Instant::now();
+        let t1 = Instant::now();
         let first = self.input_node.next_frame().expect("no frames");
+        input_ms += t1.elapsed().as_millis() as u32;
         #[cfg(feature = "instrument")]
         {
             self.times.0 += t.elapsed().as_nanos();
@@ -319,7 +325,9 @@ impl Output {
             i += 1;
             #[cfg(feature = "instrument")]
             let t = Instant::now();
+            let t1 = Instant::now();
             next = self.input_node.next_frame();
+            input_ms += t1.elapsed().as_millis() as u32;
             #[cfg(feature = "instrument")]
             {
                 self.times.0 += t.elapsed().as_nanos();
@@ -336,6 +344,8 @@ impl Output {
         {
             self.times.2 += t.elapsed().as_nanos();
         }
+        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(input_ms);
+        self.time.1 += i;
     }
 
     fn drain(
@@ -366,6 +376,7 @@ impl Output {
             config,
             cuda_fn,
             stream,
+            time: Timings(0, 0),
             #[cfg(feature = "instrument")]
             times: (0, 0, 0),
         };
@@ -377,6 +388,9 @@ impl BlankNode for Output {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         return None;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
     fn reset(&mut self) {
         self.input_node.reset();

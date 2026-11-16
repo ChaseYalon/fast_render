@@ -2,12 +2,13 @@ use std::{
     collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
+    time::Instant,
 };
 
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use ffmpeg_next::Rational;
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool};
+use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 
 #[derive(Clone, Copy, Hash)]
 pub enum WipeDirection {
@@ -39,6 +40,8 @@ pub struct Transition {
     on_gpu: Option<GpuFrame>,
     pipeline_primed: bool,
     pool: PinnedPool,
+    time: Timings,
+    input_ms: u32,
 }
 
 impl Transition {
@@ -67,7 +70,16 @@ impl Transition {
             a_done: false,
             blend_total: None,
             blend_index: 0,
+            time: Timings(0, 0),
+            input_ms: 0,
         };
+    }
+
+    fn pull(&mut self, from_b: bool) -> Option<Frame> {
+        let t1 = Instant::now();
+        let f = if from_b { self.b.next_frame() } else { self.a.next_frame() };
+        self.input_ms += t1.elapsed().as_millis() as u32;
+        return f;
     }
 
     /// Queues the upload of both frames, the blend kernel and the download of the result.
@@ -145,7 +157,7 @@ impl Transition {
                 let overlap =
                     self.seconds * fps.numerator() as usize / fps.denominator() as usize;
                 while self.queue.len() < overlap {
-                    match self.a.next_frame() {
+                    match self.pull(false) {
                         Some(f) => self.queue.push_back(f),
                         None => {
                             self.a_done = true;
@@ -156,7 +168,7 @@ impl Transition {
                 self.primed = true;
             }
             if !self.a_done {
-                match self.a.next_frame() {
+                match self.pull(false) {
                     Some(f) => {
                         self.queue.push_back(f);
                         return self.queue.pop_front().map(GpuFrame::from_host);
@@ -168,7 +180,7 @@ impl Transition {
         let total = *self.blend_total.get_or_insert(self.queue.len());
 
         match self.queue.pop_front() {
-            Some(a_frame) => match self.b.next_frame() {
+            Some(a_frame) => match self.pull(true) {
                 Some(b_frame) => {
                     self.blend_index += 1;
                     let progress = self.blend_index as f32 / (total + 1) as f32;
@@ -177,7 +189,7 @@ impl Transition {
                 // `b` ended inside the overlap, so the rest of `a` plays unblended
                 None => return Some(GpuFrame::from_host(a_frame)),
             },
-            None => return self.b.next_frame().map(GpuFrame::from_host),
+            None => return self.pull(true).map(GpuFrame::from_host),
         }
     }
 }
@@ -215,14 +227,23 @@ impl BlankNode for Transition {
         self.pipeline_primed = false;
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let t0 = Instant::now();
+        self.input_ms = 0;
         if !self.pipeline_primed {
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
             self.pipeline_primed = true;
         }
-        let out = self.ready.take()?; // 1. hand out the frame that is already here
-        self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
-        self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-        return Some(out);
+        let out = self.ready.take(); // 1. hand out the frame that is already here
+        if out.is_some() {
+            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
+            self.on_gpu = self.launch(); // 3. send the one after that to the GPU
+            self.time.1 += 1;
+        }
+        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        return out;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
 }

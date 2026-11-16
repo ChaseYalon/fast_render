@@ -179,12 +179,16 @@ impl PinnedPool {
         }
     }
 }
+#[derive(Clone, Debug)]
+///total time (ms), number of frames
+pub struct Timings(pub u32, pub u32);
 pub trait BlankNode {
     fn next_frame(&mut self) -> Option<Frame>;
     fn reset(&mut self);
     fn node_hash(&mut self);
     fn get_hash(&self) -> HashOutput;
     fn fps(&mut self) -> Rational;
+    fn time(&self) -> Timings;
 }
 pub enum Node {
     Load(Load),
@@ -286,6 +290,23 @@ impl BlankNode for Node {
             Self::Split(s) => s.fps(),
             Self::FpsChange(f) => f.fps(),
             Self::Transition(t) => t.fps(),
+        };
+    }
+    fn time(&self) -> Timings {
+        return match self {
+            Self::Load(l) => l.time(),
+            Self::Output(o) => o.time(),
+            Self::Concat(c) => c.time(),
+            Self::ColorChange(d) => d.time(),
+            Self::Trim(t) => t.time(),
+            Self::Transform(t) => t.time(),
+            Self::Crop(c) => c.time(),
+            Self::Pancake(p) => p.time(),
+            Self::Blur(b) => b.time(),
+            Self::SaturationChange(s) => s.time(),
+            Self::Split(s) => s.time(),
+            Self::FpsChange(f) => f.time(),
+            Self::Transition(t) => t.time(),
         };
     }
 }

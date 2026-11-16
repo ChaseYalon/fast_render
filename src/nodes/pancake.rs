@@ -1,11 +1,12 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
+    time::Instant,
 };
 
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool};
+use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 
 pub struct Pancake {
     pub(crate) bottom: Box<Node>,
@@ -17,6 +18,8 @@ pub struct Pancake {
     on_gpu: Option<GpuFrame>,
     primed: bool,
     pool: PinnedPool,
+    time: Timings,
+    input_ms: u32,
 }
 
 impl Pancake {
@@ -36,6 +39,8 @@ impl Pancake {
             ready: None,
             on_gpu: None,
             primed: false,
+            time: Timings(0, 0),
+            input_ms: 0,
         };
     }
 }
@@ -65,22 +70,34 @@ impl BlankNode for Pancake {
         self.hash = h.finish();
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let t0 = Instant::now();
+        self.input_ms = 0;
         if !self.primed {
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
             self.primed = true;
         }
-        let out = self.ready.take()?; // 1. hand out the frame that is already here
-        self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
-        self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-        return Some(out);
+        let out = self.ready.take(); // 1. hand out the frame that is already here
+        if out.is_some() {
+            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
+            self.on_gpu = self.launch(); // 3. send the one after that to the GPU
+            self.time.1 += 1;
+        }
+        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        return out;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
 }
 
 impl Pancake {
     fn launch(&mut self) -> Option<GpuFrame> {
         // when one input runs out, the other plays on by itself
-        let (bot, top) = match (self.bottom.next_frame(), self.top.next_frame()) {
+        let t1 = Instant::now();
+        let inputs = (self.bottom.next_frame(), self.top.next_frame());
+        self.input_ms += t1.elapsed().as_millis() as u32;
+        let (bot, top) = match inputs {
             (Some(b), Some(t)) => (b, t),
             (Some(only), None) | (None, Some(only)) => return Some(GpuFrame::from_host(only)),
             (None, None) => return None,

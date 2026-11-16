@@ -1,7 +1,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 
 /// Makes everything outside a window transparent. The frame keeps its size.
 pub struct Crop {
@@ -11,6 +12,7 @@ pub struct Crop {
     pub(crate) right_y: usize,
     pub(crate) input: Box<Node>,
     hash: HashOutput,
+    time: Timings,
 }
 
 impl Crop {
@@ -23,6 +25,7 @@ impl Crop {
             right_y,
             input: Box::new(input),
             hash: 0,
+            time: Timings(0, 0),
         };
     }
 }
@@ -49,6 +52,7 @@ impl BlankNode for Crop {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         if let Some(mut f) = self.input.next_frame() {
+            let t0 = Instant::now();
             let w = f.width as usize;
             let h = f.height as usize;
             // a window that sticks out past the frame is clamped to it
@@ -67,9 +71,14 @@ impl BlankNode for Crop {
                 }
             }
             f.a = Some(alpha);
+            self.time.0 += t0.elapsed().as_millis() as u32;
+            self.time.1 += 1;
             return Some(f);
         } else {
             return None;
         }
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
 }

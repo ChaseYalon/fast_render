@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node, trim::Trim};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings, trim::Trim};
 use ffmpeg_next::Rational;
 
 // trim end for "rest of the clip", small enough that end * fps can't overflow
@@ -81,5 +81,8 @@ impl BlankNode for Split {
     }
     fn fps(&mut self) -> Rational {
         return self.trim().fps();
+    }
+    fn time(&self) -> Timings {
+        return self.trim.as_ref().map_or(Timings(0, 0), |t| t.time());
     }
 }

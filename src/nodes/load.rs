@@ -1,4 +1,4 @@
-use crate::nodes::{BlankNode, Frame, HashOutput, Recycler};
+use crate::nodes::{BlankNode, Frame, HashOutput, Recycler, node::Timings};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
     PushKernelArg, sys,
@@ -16,7 +16,7 @@ use std::fs;
 use std::ptr;
 use std::sync::Arc;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use ffmpeg::codec::Id;
 
 /// An ffmpeg CUDA device wrapping our own context, so ffmpeg's frames live in memory our kernels
@@ -73,6 +73,7 @@ pub struct Load {
     gpu: Option<GpuDownload>,
     // host buffers page-locked with cuMemHostRegister, so downloads into them are real DMA
     registered: Vec<usize>,
+    time: Timings,
 }
 /// Copies `rows` rows of `row_len` bytes from a frame plane, dropping stride padding.
 fn copy_plane(planes: &mut Recycler, f: &Video, plane: usize, row_len: usize, rows: usize) -> Arc<[u8]> {
@@ -303,6 +304,7 @@ impl Load {
             stream,
             gpu: None,
             registered: vec![],
+            time: Timings(0, 0),
         };
     }
 }
@@ -317,14 +319,8 @@ impl Drop for Load {
         }
     }
 }
-impl BlankNode for Load {
-    fn fps(&mut self) -> Rational {
-        if self.state.is_none() {
-            self.state = Some(self.open());
-        }
-        return self.state.as_ref().unwrap().fps;
-    }
-    fn next_frame(&mut self) -> Option<Frame> {
+impl Load {
+    fn decode(&mut self) -> Option<Frame> {
         if self.state.is_none() {
             self.state = Some(self.open());
         }
@@ -388,6 +384,26 @@ impl BlankNode for Load {
                 }
             }
         }
+    }
+}
+impl BlankNode for Load {
+    fn fps(&mut self) -> Rational {
+        if self.state.is_none() {
+            let t0 = Instant::now();
+            self.state = Some(self.open());
+            self.time.0 += t0.elapsed().as_millis() as u32;
+        }
+        return self.state.as_ref().unwrap().fps;
+    }
+    fn next_frame(&mut self) -> Option<Frame> {
+        let t0 = Instant::now();
+        let f = self.decode();
+        self.time.0 += t0.elapsed().as_millis() as u32;
+        self.time.1 += f.is_some() as u32;
+        return f;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
     fn reset(&mut self) {
         self.state = None;

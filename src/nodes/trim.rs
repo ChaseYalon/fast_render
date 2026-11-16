@@ -1,6 +1,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 
 pub struct Trim {
     pub(crate) input: Box<Node>,
@@ -8,6 +9,7 @@ pub struct Trim {
     pub(crate) end_time: usize,   //seconds
     hash: HashOutput,
     frame_at: usize,
+    time: Timings,
 }
 
 impl Trim {
@@ -20,6 +22,7 @@ impl Trim {
             end_time,
             hash: 0,
             frame_at: 0,
+            time: Timings(0, 0),
         };
     }
 }
@@ -44,6 +47,8 @@ impl BlankNode for Trim {
         self.frame_at = 0;
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let t0 = Instant::now();
+        let mut input_ms = 0;
         let start_target_frame =
             self.start_time * self.fps().numerator() as usize / self.fps().denominator() as usize;
         let end_target_frame =
@@ -52,12 +57,20 @@ impl BlankNode for Trim {
         if self.frame_at >= end_target_frame {
             return None;
         }
+        let t1 = Instant::now();
         while self.frame_at < start_target_frame {
             self.frame_at += 1;
             self.input.next_frame();
         }
         self.frame_at += 1;
         // if the input ends before end_time, this is None and the trim ends with it
-        return self.input.next_frame();
+        let f = self.input.next_frame();
+        input_ms += t1.elapsed().as_millis() as u32;
+        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(input_ms);
+        self.time.1 += f.is_some() as u32;
+        return f;
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
     }
 }
