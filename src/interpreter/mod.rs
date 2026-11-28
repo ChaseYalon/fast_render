@@ -3,12 +3,9 @@ mod lexer;
 mod parser;
 use std::sync::Arc;
 
-use cudarc::driver::CudaContext;
-
 use crate::{
-    Kernels,
     interpreter::{interpreter::Interpreter, lexer::Lexer, parser::Parser},
-    nodes::Node,
+    plan::Plan,
     project::ProjectConfig,
 };
 pub struct GraphBuilder {}
@@ -16,15 +13,11 @@ impl GraphBuilder {
     pub fn new() -> GraphBuilder {
         return GraphBuilder {};
     }
-    pub fn build(
-        &self,
-        input: String,
-        ctx: Arc<CudaContext>,
-        kernels: Kernels,
-    ) -> (Node, ProjectConfig) {
+    /// Parses `input` into a plan; `Plan::to_graph` turns it into nodes that can run.
+    pub fn build(&self, input: String) -> (Arc<Plan>, ProjectConfig) {
         let mut l = Lexer::new(input);
         let mut p = Parser::new(l.lex().to_vec());
-        let mut i = Interpreter::new(p.parse().to_vec(), ctx, kernels);
+        let mut i = Interpreter::new(p.parse().to_vec());
         i.run();
         return (i.graph_root.unwrap(), i.cfg.unwrap());
     }

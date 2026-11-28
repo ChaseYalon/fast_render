@@ -2,7 +2,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 
 /// Makes everything outside a window transparent. The frame keeps its size.
@@ -31,12 +30,6 @@ impl Crop {
             hash: 0,
             time: Timings(0, 0),
         };
-    }
-}
-
-impl Crop {
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0];
     }
 }
 
@@ -96,10 +89,7 @@ impl BlankNode for Crop {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("crop", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("crop", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.input];
     }
 }

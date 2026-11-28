@@ -1,5 +1,4 @@
-use crate::cost_weights;
-use crate::nodes::{BlankNode, Frame, HashOutput, Recycler, node::Timings};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, Recycler, node::Timings};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
     PushKernelArg, sys,
@@ -256,20 +255,39 @@ fn gpu_planes(
     return (y, u, v);
 }
 
+/// Index and frame rate of the best video stream in `ictx`.
+fn video_stream(ictx: &ffmpeg::format::context::Input, path: &str) -> (usize, Rational) {
+    let stream = ictx.streams().best(Type::Video).expect("no video stream");
+    let fps = stream.avg_frame_rate();
+    assert!(
+        fps.numerator() > 0 && fps.denominator() > 0,
+        "could not read the frame rate of {path}"
+    );
+    return (stream.index(), fps);
+}
+
+/// Frames in `ictx` at `fps`, from the container duration.
+fn total_frames(ictx: &ffmpeg::format::context::Input, fps: Rational) -> u64 {
+    // duration() is in AV_TIME_BASE (us)
+    return ictx.duration().max(0) as u64 * fps.numerator() as u64
+        / (fps.denominator() as u64 * 1_000_000);
+}
+
+/// Frame rate and frame count of `path`, read from its header without opening a decoder.
+pub fn probe(path: &str) -> (Rational, u64) {
+    ffmpeg::init().unwrap();
+    let ictx = input(path).unwrap();
+    let (_, fps) = video_stream(&ictx, path);
+    return (fps, total_frames(&ictx, fps));
+}
+
 impl Load {
     fn open(&self) -> Decoding {
         ffmpeg::init().unwrap();
 
-        let mut ictx = input(&self.file_path).unwrap();
-        let stream = ictx.streams().best(Type::Video).expect("no video stream");
-        let idx = stream.index();
-        let fps = stream.avg_frame_rate();
-        assert!(
-            fps.numerator() > 0 && fps.denominator() > 0,
-            "could not read the frame rate of {}",
-            self.file_path
-        );
-        let params = stream.parameters();
+        let ictx = input(&self.file_path).unwrap();
+        let (idx, fps) = video_stream(&ictx, &self.file_path);
+        let params = ictx.stream(idx).unwrap().parameters();
         let name = match params.id() {
             Id::H264 => Some("h264_cuvid"),
             Id::HEVC => Some("hevc_cuvid"),
@@ -301,9 +319,7 @@ impl Load {
             }
         };
         let (w, h) = (decoder.width(), decoder.height());
-        // duration() is in AV_TIME_BASE (us)
-        let frames = ictx.duration().max(0) as u64 * fps.numerator() as u64
-            / (fps.denominator() as u64 * 1_000_000);
+        let frames = total_frames(&ictx, fps);
 
         return Decoding {
             ictx,
@@ -410,12 +426,6 @@ impl Load {
         }
     }
 }
-impl Load {
-    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0];
-    }
-}
 impl BlankNode for Load {
     fn fps(&mut self) -> Rational {
         if self.state.is_none() {
@@ -439,11 +449,8 @@ impl BlankNode for Load {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("load", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("load", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![];
     }
     fn reset(&mut self) {
         self.state = None;

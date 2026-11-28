@@ -6,7 +6,6 @@ use std::{
 
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 
 pub struct Pancake {
@@ -40,14 +39,6 @@ impl Pancake {
         };
     }
 }
-impl Pancake {
-    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
-    /// Cost is per composited frame (min of the inputs' frame counts); pass-through frames cost ~0.
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0];
-    }
-}
-
 impl BlankNode for Pancake {
     fn reset(&mut self) {
         self.top.reset();
@@ -95,11 +86,8 @@ impl BlankNode for Pancake {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("pancake", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("pancake", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.bottom, &*self.top];
     }
 }
 

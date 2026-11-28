@@ -1,7 +1,6 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
-use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 use ffmpeg_next::Rational;
 
@@ -34,13 +33,6 @@ impl FpsChange {
             current: None,
             time: Timings(0, 0),
         };
-    }
-}
-
-impl FpsChange {
-    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0];
     }
 }
 
@@ -99,10 +91,7 @@ impl BlankNode for FpsChange {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("fps_change", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("fps_change", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.input];
     }
 }

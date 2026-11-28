@@ -1,4 +1,3 @@
-use crate::cost_weights;
 use crate::nodes::load::cuda_device;
 use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 use crate::project::ProjectConfig;
@@ -398,12 +397,6 @@ impl Output {
         };
     }
 }
-impl Output {
-    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0];
-    }
-}
 impl BlankNode for Output {
     fn fps(&mut self) -> Rational {
         return self.input_node.fps();
@@ -417,11 +410,8 @@ impl BlankNode for Output {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("output", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("output", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.input_node];
     }
     fn reset(&mut self) {
         self.input_node.reset();

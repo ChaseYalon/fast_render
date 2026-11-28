@@ -4,15 +4,14 @@ use std::{
     rc::Rc,
 };
 
-use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings, trim::Trim};
 use ffmpeg_next::Rational;
 
 // trim end for "rest of the clip", small enough that end * fps can't overflow
-const END_OF_CLIP: usize = u32::MAX as usize;
+pub(crate) const END_OF_CLIP: usize = u32::MAX as usize;
 
 #[derive(Clone, Copy, Hash, PartialEq)]
-pub(crate) enum Side {
+pub enum Side {
     First,
     Second,
 }
@@ -58,11 +57,6 @@ impl Split {
         }
         return self.trim.as_mut().unwrap();
     }
-
-    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0];
-    }
 }
 
 impl BlankNode for Split {
@@ -100,10 +94,9 @@ impl BlankNode for Split {
     fn time(&self) -> Timings {
         return self.trim.as_ref().map_or(Timings(0, 0), |t| t.time());
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("split", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("split", self.cost_features().len());
+    /// The input sits in a shared RefCell until this half claims it, so it can only be
+    /// borrowed once it has moved into `trim`; before that (or if the other half took it) this is empty.
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return self.trim.as_ref().map_or(vec![], |t| t.previous_nodes());
     }
 }

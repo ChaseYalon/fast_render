@@ -3,11 +3,13 @@ mod fuzzer;
 mod interpreter;
 mod nodes;
 mod optimizer;
+mod plan;
 mod project;
 mod tuner;
 use crate::fuzzer::Fuzzer;
 use crate::interpreter::GraphBuilder;
 use crate::nodes::{BlankNode, Node};
+use crate::optimizer::Optimizer;
 use cudarc::driver::{CudaContext, CudaFunction};
 use cudarc::nvrtc;
 use std::sync::Arc;
@@ -138,7 +140,13 @@ fn main() {
                 println!("{:?}", file.path());
                 let text = fs::read_to_string(file.path().clone()).unwrap();
                 let builder = GraphBuilder::new();
-                let (root, _) = builder.build(text, cuda_ctx.clone(), kernels.clone());
+                let (plan, _) = builder.build(text);
+                let mut optimizer = Optimizer::new();
+                let root = if args.contains(&"--no-op".to_string()) {
+                    plan.to_graph(&cuda_ctx, &kernels)
+                } else {
+                    optimizer.run(plan, &cuda_ctx.clone(), kernels.clone())
+                };
                 if let Node::Output(mut o) = root {
                     let start = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -188,10 +196,17 @@ fn main() {
 
     let text = fs::read_to_string(args[1].clone()).unwrap();
     let builder = GraphBuilder::new();
-    let (root, _) = builder.build(text, cuda_ctx, kernels);
+    let (plan, _) = builder.build(text);
+    let mut optimizer = Optimizer::new();
+    let root = if args.contains(&"--no-op".to_string()) {
+        plan.to_graph(&cuda_ctx, &kernels)
+    } else {
+        optimizer.run(plan, &cuda_ctx, kernels)
+    };
     if let Node::Output(mut o) = root {
         #[cfg(feature = "instrument")]
         let start = std::time::Instant::now();
+
         o.run();
         #[cfg(feature = "instrument")]
         print_times("run", &mut o, start.elapsed().as_nanos());

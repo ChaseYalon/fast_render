@@ -14,6 +14,7 @@ use crate::cost_weights;
 use crate::fuzzer::Fuzzer;
 use crate::interpreter::GraphBuilder;
 use crate::nodes::{BlankNode, Node};
+use crate::plan::Plan;
 
 /// A panic can leave the CUDA context unusable; stop after this many in a row.
 const MAX_FAILS: usize = 3;
@@ -27,33 +28,13 @@ const GPU_NODES: [&str; 6] = [
     "transition",
 ];
 
-/// Cost key, cost features, and the nodes feeding `n`.
-fn parts(n: &Node) -> (&'static str, Vec<f32>, Vec<&Node>) {
-    return match n {
-        Node::Load(l) => ("load", l.cost_features(), vec![]),
-        Node::Output(o) => ("output", o.cost_features(), vec![&*o.input_node]),
-        Node::Concat(c) => ("concat", c.cost_features(), c.input_nodes.iter().collect()),
-        Node::ColorChange(c) => ("color_change", c.cost_features(), vec![&*c.input]),
-        Node::Trim(t) => ("trim", t.cost_features(), vec![&*t.input]),
-        Node::Transform(t) => ("transform", t.cost_features(), vec![&*t.input]),
-        Node::Crop(c) => ("crop", c.cost_features(), vec![&*c.input]),
-        Node::Pancake(p) => ("pancake", p.cost_features(), vec![&*p.bottom, &*p.top]),
-        Node::Blur(b) => ("blur", b.cost_features(), vec![&*b.input]),
-        Node::SaturationChange(s) => ("saturation_change", s.cost_features(), vec![&*s.input]),
-        Node::Split(s) => (
-            "split",
-            s.cost_features(),
-            s.trim.iter().map(|t| &*t.input).collect(),
-        ),
-        Node::FpsChange(f) => ("fps_change", f.cost_features(), vec![&*f.input]),
-        Node::Transition(t) => ("transition", t.cost_features(), vec![&*t.a, &*t.b]),
-    };
-}
-
-fn all_nodes<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
-    out.push(n);
-    for i in parts(n).2 {
-        all_nodes(i, out);
+/// Every node of the rendered graph `n`, next to the plan node `p` it was built from. The cost
+/// model reads the plan; the measured time comes from the node.
+fn all_nodes<'a>(p: &'a Plan, n: &'a Node, out: &mut Vec<(&'a Plan, &'a Node)>) {
+    out.push((p, n));
+    // a Split that never pulled a frame shows no input, so its subtree is left out, as before
+    for (pi, ni) in p.inputs().into_iter().zip(n.previous_nodes()) {
+        all_nodes(pi, ni, out);
     }
 }
 
@@ -144,9 +125,13 @@ impl Probe {
 }
 
 /// Builds and renders `text` with the probe sampled every PROBE_EVERY_FRAMES frames,
-/// deletes the video, returns the graph, its megapixels and the median probe us.
-/// None if the graph panicked.
-fn render(text: String, ctx: &Arc<CudaContext>, kernels: &Kernels) -> Option<(Node, f32, f32)> {
+/// deletes the video, returns the plan, the graph built from it, its megapixels and the median
+/// probe us. None if the graph panicked.
+fn render(
+    text: String,
+    ctx: &Arc<CudaContext>,
+    kernels: &Kernels,
+) -> Option<(Arc<Plan>, Node, f32, f32)> {
     let r = panic::catch_unwind(panic::AssertUnwindSafe(|| render_inner(text, ctx, kernels)));
     if r.is_err() {
         ctx.synchronize().ok();
@@ -154,9 +139,13 @@ fn render(text: String, ctx: &Arc<CudaContext>, kernels: &Kernels) -> Option<(No
     return r.ok();
 }
 
-fn render_inner(text: String, ctx: &Arc<CudaContext>, kernels: &Kernels) -> (Node, f32, f32) {
-    let (root, cfg) = GraphBuilder::new().build(text, ctx.clone(), kernels.clone());
-    let Node::Output(mut o) = root else {
+fn render_inner(
+    text: String,
+    ctx: &Arc<CudaContext>,
+    kernels: &Kernels,
+) -> (Arc<Plan>, Node, f32, f32) {
+    let (plan, cfg) = GraphBuilder::new().build(text);
+    let Node::Output(mut o) = plan.to_graph(ctx, kernels) else {
         unreachable!()
     };
     let mut probe = Probe::new(ctx, kernels);
@@ -176,6 +165,7 @@ fn render_inner(text: String, ctx: &Arc<CudaContext>, kernels: &Kernels) -> (Nod
     }
     let probe_us = median(&mut samples);
     return (
+        plan,
         Node::Output(o),
         (cfg.width * cfg.height) as f32 / 1e6,
         probe_us,
@@ -274,7 +264,8 @@ pub fn run(ctx: &Arc<CudaContext>, kernels: &Kernels, train: usize, eval: usize)
     let mut graph_probe: Vec<f32> = vec![];
     let mut fails = 0;
     for i in 0..train {
-        let Some((root, mp, probe_us)) = render(Fuzzer::new().fuzz(false), ctx, kernels) else {
+        let Some((plan, root, mp, probe_us)) = render(Fuzzer::new().fuzz(false), ctx, kernels)
+        else {
             println!("[Tune] {} train {}/{train} panicked, skipped", now(), i + 1);
             fails += 1;
             if fails == MAX_FAILS {
@@ -291,9 +282,9 @@ pub fn run(ctx: &Arc<CudaContext>, kernels: &Kernels, train: usize, eval: usize)
         let g = graph_probe.len();
         graph_probe.push(probe_us);
         let mut nodes = vec![];
-        all_nodes(&root, &mut nodes);
-        for n in nodes {
-            let (name, features, _) = parts(n);
+        all_nodes(&plan, &root, &mut nodes);
+        for (p, n) in nodes {
+            let (name, features) = (p.cost_key(), p.cost_features());
             let t = n.time();
             let scale = mp as f64 * t.1 as f64;
             // per-frame features, then 1 for the one-off cost
@@ -431,7 +422,7 @@ rank = share of pairwise gaps ordered right, gap error = |predicted - measured g
     let (mut all, n, mut fails) = ((0.0, 0.0, 0.0), graphs.len(), 0);
     let mut ranks: Vec<f32> = vec![];
     for (k, (file, text)) in graphs.into_iter().enumerate() {
-        let Some((root, mp, probe_us)) = render(text, ctx, kernels) else {
+        let Some((plan, root, mp, probe_us)) = render(text, ctx, kernels) else {
             println!("[Tune] {} eval {}/{n} panicked, skipped", now(), k + 1);
             fails += 1;
             if fails == MAX_FAILS {
@@ -447,16 +438,16 @@ rank = share of pairwise gaps ordered right, gap error = |predicted - measured g
         );
         cost_weights::set_speed(probe_us / probe_ref);
         let mut nodes = vec![];
-        all_nodes(&root, &mut nodes);
+        all_nodes(&plan, &root, &mut nodes);
         let (mut ms, mut ps) = (vec![], vec![]);
-        for n in &nodes {
+        for (p, n) in &nodes {
             let t = n.time();
             ms.push(t.0 as f64);
-            ps.push(n.cost(mp) as f64 * t.1 as f64 + n.fixed_cost() as f64);
+            ps.push(p.cost(mp) as f64 * t.1 as f64 + p.fixed_cost() as f64);
         }
         let scale = ms.iter().sum::<f64>() / ps.iter().sum::<f64>().max(1e-9);
-        for (i, n) in nodes.iter().enumerate() {
-            let (name, m, p) = (parts(n).0, ms[i], ps[i] * scale);
+        for (i, (plan_node, _)) in nodes.iter().enumerate() {
+            let (name, m, p) = (plan_node.cost_key(), ms[i], ps[i] * scale);
             match total.iter_mut().find(|e| e.0 == name) {
                 Some(e) => {
                     e.1 += m;

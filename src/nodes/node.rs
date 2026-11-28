@@ -192,10 +192,8 @@ pub trait BlankNode {
     /// Frames this node will produce, worked out from file durations and fps without decoding.
     fn frame_count(&mut self) -> u64;
     fn time(&self) -> Timings;
-    /// Estimated us per frame for frames of `megapixel_count` MP; weights come from `--tune`.
-    fn cost(&self, megapixel_count: f32) -> f32;
-    /// Estimated one-off us per node (opening files, starting decoders, filling pipelines).
-    fn fixed_cost(&self) -> f32;
+    /// The nodes this node reads frames from, in input order.
+    fn previous_nodes(&self) -> Vec<&Node>;
 }
 pub enum Node {
     Load(Load),
@@ -212,7 +210,6 @@ pub enum Node {
     FpsChange(FpsChange),
     Transition(Transition),
 }
-
 impl BlankNode for Node {
     fn next_frame(&mut self) -> Option<Frame> {
         return match self {
@@ -333,38 +330,21 @@ impl BlankNode for Node {
             Self::Transition(t) => t.time(),
         };
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
+    fn previous_nodes(&self) -> Vec<&Node> {
         return match self {
-            Self::Load(l) => l.cost(megapixel_count),
-            Self::Output(o) => o.cost(megapixel_count),
-            Self::Concat(c) => c.cost(megapixel_count),
-            Self::ColorChange(d) => d.cost(megapixel_count),
-            Self::Trim(t) => t.cost(megapixel_count),
-            Self::Transform(t) => t.cost(megapixel_count),
-            Self::Crop(c) => c.cost(megapixel_count),
-            Self::Pancake(p) => p.cost(megapixel_count),
-            Self::Blur(b) => b.cost(megapixel_count),
-            Self::SaturationChange(s) => s.cost(megapixel_count),
-            Self::Split(s) => s.cost(megapixel_count),
-            Self::FpsChange(f) => f.cost(megapixel_count),
-            Self::Transition(t) => t.cost(megapixel_count),
-        };
-    }
-    fn fixed_cost(&self) -> f32 {
-        return match self {
-            Self::Load(l) => l.fixed_cost(),
-            Self::Output(o) => o.fixed_cost(),
-            Self::Concat(c) => c.fixed_cost(),
-            Self::ColorChange(d) => d.fixed_cost(),
-            Self::Trim(t) => t.fixed_cost(),
-            Self::Transform(t) => t.fixed_cost(),
-            Self::Crop(c) => c.fixed_cost(),
-            Self::Pancake(p) => p.fixed_cost(),
-            Self::Blur(b) => b.fixed_cost(),
-            Self::SaturationChange(s) => s.fixed_cost(),
-            Self::Split(s) => s.fixed_cost(),
-            Self::FpsChange(f) => f.fixed_cost(),
-            Self::Transition(t) => t.fixed_cost(),
+            Self::Load(l) => l.previous_nodes(),
+            Self::Output(o) => o.previous_nodes(),
+            Self::Concat(c) => c.previous_nodes(),
+            Self::ColorChange(d) => d.previous_nodes(),
+            Self::Trim(t) => t.previous_nodes(),
+            Self::Transform(t) => t.previous_nodes(),
+            Self::Crop(c) => c.previous_nodes(),
+            Self::Pancake(p) => p.previous_nodes(),
+            Self::Blur(b) => b.previous_nodes(),
+            Self::SaturationChange(s) => s.previous_nodes(),
+            Self::Split(s) => s.previous_nodes(),
+            Self::FpsChange(f) => f.previous_nodes(),
+            Self::Transition(t) => t.previous_nodes(),
         };
     }
 }

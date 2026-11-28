@@ -6,7 +6,6 @@ use std::{
 
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::cost_weights;
 use crate::nodes::{
     BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
 };
@@ -122,11 +121,6 @@ impl Blur {
         return result;
     }
 
-    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a*sigma + b).
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![self.sigma, 1.0];
-    }
-
     fn launch(&mut self) -> Option<GpuFrame> {
         let t1 = Instant::now();
         let f = self.input.next_frame();
@@ -187,12 +181,7 @@ impl BlankNode for Blur {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        // us per frame per megapixel = weights · features, weights fit by `--tune`
-        let kernel_cost = cost_weights::eval("blur", &self.cost_features());
-        return megapixel_count * kernel_cost;
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("blur", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.input];
     }
 }

@@ -4,7 +4,6 @@ use std::{
     time::Instant,
 };
 
-use crate::cost_weights;
 use crate::nodes::{
     BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
 };
@@ -80,9 +79,6 @@ impl ColorChange {
         let a = f.a.map(Plane::Host);
         return Some(self.pool.seal(f.width, f.height, y, u, v, a));
     }
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![self.strength, 1.0];
-    }
 }
 impl BlankNode for ColorChange {
     fn fps(&mut self) -> Rational {
@@ -130,11 +126,7 @@ impl BlankNode for ColorChange {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, _megapixel_count: f32) -> f32 {
-        let kernel_cost = cost_weights::eval("color_change", &self.cost_features());
-        return _megapixel_count * kernel_cost;
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("color_change", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.input];
     }
 }

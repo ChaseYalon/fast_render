@@ -7,7 +7,6 @@ use std::{
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use ffmpeg_next::Rational;
 
-use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 
 #[derive(Clone, Copy, Hash)]
@@ -188,15 +187,6 @@ impl Transition {
     }
 }
 
-impl Transition {
-    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
-    /// Note: for Transition, cost and time() are per *blended* frame (seconds * fps of them);
-    /// the frames outside the overlap pass straight through and cost ~0.
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0];
-    }
-}
-
 impl BlankNode for Transition {
     fn fps(&mut self) -> Rational {
         let fps = self.a.fps();
@@ -256,10 +246,7 @@ impl BlankNode for Transition {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("transition", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("transition", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.a, &*self.b];
     }
 }

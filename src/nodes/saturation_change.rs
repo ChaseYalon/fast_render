@@ -4,7 +4,6 @@ use std::{
     time::Instant,
 };
 
-use crate::cost_weights;
 use crate::nodes::{
     BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
 };
@@ -86,13 +85,6 @@ impl SaturationChange {
     }
 }
 
-impl SaturationChange {
-    /// [1, factor]
-    pub fn cost_features(&self) -> Vec<f32> {
-        return vec![1.0, self.factor];
-    }
-}
-
 impl BlankNode for SaturationChange {
     fn fps(&mut self) -> Rational {
         return self.input.fps();
@@ -138,10 +130,7 @@ impl BlankNode for SaturationChange {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("saturation_change", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("saturation_change", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.input];
     }
 }

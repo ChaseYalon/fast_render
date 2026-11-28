@@ -2,9 +2,9 @@ use std::{hash::DefaultHasher, sync::Arc, time::Instant};
 
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 use std::hash::{Hash, Hasher};
+#[derive(Clone, Copy)]
 pub struct TransformConfig {
     pub trans_x: f32,
     pub trans_y: f32,
@@ -25,6 +25,30 @@ impl Hash for TransformConfig {
         self.scale_x.to_bits().hash(state);
         self.scale_y.to_bits().hash(state);
         self.scale_factor.to_bits().hash(state);
+    }
+}
+impl TransformConfig {
+    /// Fraction of a w x h output that maps inside the source (same math as the kernel),
+    /// sampled on a 64x36 grid.
+    pub fn coverage(&self, w: f32, h: f32) -> f32 {
+        let (sin_t, cos_t) = self.deg_of_rot.to_radians().sin_cos();
+        let (gx, gy) = (64, 36);
+        let mut inside = 0;
+        for i in 0..gx {
+            for j in 0..gy {
+                let x = (i as f32 + 0.5) * w / gx as f32;
+                let y = (j as f32 + 0.5) * h / gy as f32;
+                let x = self.scale_x + (x - self.scale_x) / self.scale_factor;
+                let y = self.scale_y + (y - self.scale_y) / self.scale_factor;
+                let (dx, dy) = (x - self.rot_x, y - self.rot_y);
+                let sx = self.rot_x + cos_t * dx + sin_t * dy - self.trans_x;
+                let sy = self.rot_y - sin_t * dx + cos_t * dy - self.trans_y;
+                if sx >= 0.0 && sy >= 0.0 && sx <= w - 1.0 && sy <= h - 1.0 {
+                    inside += 1;
+                }
+            }
+        }
+        return inside as f32 / (gx * gy) as f32;
     }
 }
 pub struct Transform {
@@ -63,39 +87,6 @@ impl Transform {
             time: Timings(0, 0),
             input_us: 0,
         };
-    }
-}
-
-impl Transform {
-    /// [1, coverage, coverage * |sin 2θ|, coverage / scale_factor]
-    pub fn cost_features(&self) -> Vec<f32> {
-        let cov = self.coverage(1920.0, 1080.0);
-        let sin2 = (2.0 * self.config.deg_of_rot.to_radians()).sin().abs();
-        return vec![1.0, cov, cov * sin2, cov / self.config.scale_factor];
-    }
-
-    /// Fraction of a w x h output that maps inside the source (same math as the kernel),
-    /// sampled on a 64x36 grid.
-    fn coverage(&self, w: f32, h: f32) -> f32 {
-        let c = &self.config;
-        let (sin_t, cos_t) = c.deg_of_rot.to_radians().sin_cos();
-        let (gx, gy) = (64, 36);
-        let mut inside = 0;
-        for i in 0..gx {
-            for j in 0..gy {
-                let x = (i as f32 + 0.5) * w / gx as f32;
-                let y = (j as f32 + 0.5) * h / gy as f32;
-                let x = c.scale_x + (x - c.scale_x) / c.scale_factor;
-                let y = c.scale_y + (y - c.scale_y) / c.scale_factor;
-                let (dx, dy) = (x - c.rot_x, y - c.rot_y);
-                let sx = c.rot_x + cos_t * dx + sin_t * dy - c.trans_x;
-                let sy = c.rot_y - sin_t * dx + cos_t * dy - c.trans_y;
-                if sx >= 0.0 && sy >= 0.0 && sx <= w - 1.0 && sy <= h - 1.0 {
-                    inside += 1;
-                }
-            }
-        }
-        return inside as f32 / (gx * gy) as f32;
     }
 }
 
@@ -144,11 +135,8 @@ impl BlankNode for Transform {
     fn time(&self) -> Timings {
         return self.time.clone();
     }
-    fn cost(&self, megapixel_count: f32) -> f32 {
-        return megapixel_count * cost_weights::eval("transform", &self.cost_features());
-    }
-    fn fixed_cost(&self) -> f32 {
-        return cost_weights::fixed("transform", self.cost_features().len());
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.input];
     }
 }
 
