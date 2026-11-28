@@ -4,7 +4,10 @@ use std::{
     time::Instant,
 };
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings};
+use crate::cost_weights;
+use crate::nodes::{
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
+};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig};
 use ffmpeg_next::Rational;
@@ -22,7 +25,7 @@ pub struct SaturationChange {
     primed: bool,
     pool: PinnedPool,
     time: Timings,
-    input_ms: u32,
+    input_us: u64,
 }
 
 impl SaturationChange {
@@ -44,7 +47,7 @@ impl SaturationChange {
             on_gpu: None,
             primed: false,
             time: Timings(0, 0),
-            input_ms: 0,
+            input_us: 0,
         };
     }
 
@@ -72,7 +75,7 @@ impl SaturationChange {
     fn launch(&mut self) -> Option<GpuFrame> {
         let t1 = Instant::now();
         let f = self.input.next_frame();
-        self.input_ms += t1.elapsed().as_millis() as u32;
+        self.input_us += t1.elapsed().as_micros() as u64;
         let f = f?;
         let u = self.run_plane(&f.u);
         let v = self.run_plane(&f.v);
@@ -83,9 +86,19 @@ impl SaturationChange {
     }
 }
 
+impl SaturationChange {
+    /// [1, factor]
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![1.0, self.factor];
+    }
+}
+
 impl BlankNode for SaturationChange {
     fn fps(&mut self) -> Rational {
         return self.input.fps();
+    }
+    fn frame_count(&mut self) -> u64 {
+        return self.input.frame_count();
     }
     fn get_hash(&self) -> HashOutput {
         return self.hash;
@@ -106,7 +119,7 @@ impl BlankNode for SaturationChange {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        self.input_ms = 0;
+        self.input_us = 0;
         if !self.primed {
             // the first call has nothing waiting, so it pays for a full frame
             self.ready = self.launch().map(|g| self.pool.finish(g));
@@ -119,10 +132,16 @@ impl BlankNode for SaturationChange {
             self.on_gpu = self.launch(); // 3. send the one after that to the GPU
             self.time.1 += 1;
         }
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
         return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("saturation_change", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("saturation_change", self.cost_features().len());
     }
 }

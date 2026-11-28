@@ -160,6 +160,7 @@ dependencies = [
  "ffmpeg-next",
  "itertools",
  "rand",
+ "serde_json",
 ]
 
 [[package]]

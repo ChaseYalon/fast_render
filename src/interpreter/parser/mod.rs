@@ -44,7 +44,11 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(toks: Vec<Tokens>) -> Parser {
-        return Parser { toks, pos: 0, ast: vec![] };
+        return Parser {
+            toks,
+            pos: 0,
+            ast: vec![],
+        };
     }
 
     fn peek(&self) -> Option<&Tokens> {

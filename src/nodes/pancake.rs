@@ -6,6 +6,7 @@ use std::{
 
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
+use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 
 pub struct Pancake {
@@ -19,16 +20,11 @@ pub struct Pancake {
     primed: bool,
     pool: PinnedPool,
     time: Timings,
-    input_ms: u32,
+    input_us: u64,
 }
 
 impl Pancake {
-    pub fn new(
-        bottom: Node,
-        top: Node,
-        cuda_fn: CudaFunction,
-        stream: Arc<CudaStream>,
-    ) -> Pancake {
+    pub fn new(bottom: Node, top: Node, cuda_fn: CudaFunction, stream: Arc<CudaStream>) -> Pancake {
         return Pancake {
             bottom: Box::new(bottom),
             top: Box::new(top),
@@ -40,10 +36,18 @@ impl Pancake {
             on_gpu: None,
             primed: false,
             time: Timings(0, 0),
-            input_ms: 0,
+            input_us: 0,
         };
     }
 }
+impl Pancake {
+    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
+    /// Cost is per composited frame (min of the inputs' frame counts); pass-through frames cost ~0.
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![1.0];
+    }
+}
+
 impl BlankNode for Pancake {
     fn reset(&mut self) {
         self.top.reset();
@@ -56,6 +60,9 @@ impl BlankNode for Pancake {
         let fps = self.bottom.fps();
         assert_eq!(fps, self.top.fps(), "pancake inputs must have the same fps");
         return fps;
+    }
+    fn frame_count(&mut self) -> u64 {
+        return self.bottom.frame_count().max(self.top.frame_count());
     }
     fn get_hash(&self) -> HashOutput {
         return self.hash;
@@ -71,7 +78,7 @@ impl BlankNode for Pancake {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        self.input_ms = 0;
+        self.input_us = 0;
         if !self.primed {
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
@@ -81,13 +88,18 @@ impl BlankNode for Pancake {
         if out.is_some() {
             self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
             self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-            self.time.1 += 1;
         }
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
         return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("pancake", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("pancake", self.cost_features().len());
     }
 }
 
@@ -96,12 +108,14 @@ impl Pancake {
         // when one input runs out, the other plays on by itself
         let t1 = Instant::now();
         let inputs = (self.bottom.next_frame(), self.top.next_frame());
-        self.input_ms += t1.elapsed().as_millis() as u32;
+        self.input_us += t1.elapsed().as_micros() as u64;
         let (bot, top) = match inputs {
             (Some(b), Some(t)) => (b, t),
             (Some(only), None) | (None, Some(only)) => return Some(GpuFrame::from_host(only)),
             (None, None) => return None,
         };
+        // only composited frames cost anything, so they're the frames time() counts
+        self.time.1 += 1;
         assert!(
             bot.width == top.width && bot.height == top.height,
             "pancake inputs must be the same size"
@@ -109,8 +123,12 @@ impl Pancake {
         let len = bot.y.len();
         let s = &self.stream;
 
-        let bot_a = bot.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
-        let top_a = top.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
+        let bot_a = bot
+            .a
+            .unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
+        let top_a = top
+            .a
+            .unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
 
         let y_bot = self.pool.upload(&bot.y);
         let u_bot = self.pool.upload(&bot.u);

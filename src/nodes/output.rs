@@ -1,3 +1,4 @@
+use crate::cost_weights;
 use crate::nodes::load::cuda_device;
 use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 use crate::project::ProjectConfig;
@@ -20,6 +21,9 @@ pub struct Output {
     cuda_fn: CudaFunction,
     stream: Arc<CudaStream>,
     time: Timings,
+    /// (every n frames, probe); its time is excluded from Output's own
+    pub(crate) probe: Option<(u32, Box<dyn FnMut() -> f32>)>,
+    pub(crate) probe_samples: Vec<f32>,
     #[cfg(feature = "instrument")]
     pub times: (u128, u128, u128),
 }
@@ -219,13 +223,16 @@ fn open_encoder(
 impl Output {
     pub fn run(&mut self) {
         let t0 = Instant::now();
-        let mut input_ms = 0;
+        let mut input_us = 0;
         ffmpeg::init().unwrap();
         let fps = self.config.fps;
         let t1 = Instant::now();
         let input_fps = self.input_node.fps();
-        input_ms += t1.elapsed().as_millis() as u32;
-        assert_eq!(input_fps, fps, "the input's fps doesn't match the project's fps");
+        input_us += t1.elapsed().as_micros() as u64;
+        assert_eq!(
+            input_fps, fps,
+            "the input's fps doesn't match the project's fps"
+        );
 
         let (w, h) = (self.config.width, self.config.height);
         assert!(w % 2 == 0 && h % 2 == 0, "the project size must be even");
@@ -233,7 +240,7 @@ impl Output {
         let t = Instant::now();
         let t1 = Instant::now();
         let first = self.input_node.next_frame().expect("no frames");
-        input_ms += t1.elapsed().as_millis() as u32;
+        input_us += t1.elapsed().as_micros() as u64;
         #[cfg(feature = "instrument")]
         {
             self.times.0 += t.elapsed().as_nanos();
@@ -323,11 +330,18 @@ impl Output {
                 self.times.2 += t.elapsed().as_nanos();
             }
             i += 1;
+            if let Some((every, probe)) = self.probe.as_mut() {
+                if i % *every == 0 {
+                    let t1 = Instant::now();
+                    self.probe_samples.push(probe());
+                    input_us += t1.elapsed().as_micros() as u64;
+                }
+            }
             #[cfg(feature = "instrument")]
             let t = Instant::now();
             let t1 = Instant::now();
             next = self.input_node.next_frame();
-            input_ms += t1.elapsed().as_millis() as u32;
+            input_us += t1.elapsed().as_micros() as u64;
             #[cfg(feature = "instrument")]
             {
                 self.times.0 += t.elapsed().as_nanos();
@@ -344,7 +358,7 @@ impl Output {
         {
             self.times.2 += t.elapsed().as_nanos();
         }
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(input_ms);
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
         self.time.1 += i;
     }
 
@@ -377,20 +391,37 @@ impl Output {
             cuda_fn,
             stream,
             time: Timings(0, 0),
+            probe: None,
+            probe_samples: vec![],
             #[cfg(feature = "instrument")]
             times: (0, 0, 0),
         };
+    }
+}
+impl Output {
+    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![1.0];
     }
 }
 impl BlankNode for Output {
     fn fps(&mut self) -> Rational {
         return self.input_node.fps();
     }
+    fn frame_count(&mut self) -> u64 {
+        return self.input_node.frame_count();
+    }
     fn next_frame(&mut self) -> Option<Frame> {
         return None;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("output", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("output", self.cost_features().len());
     }
     fn reset(&mut self) {
         self.input_node.reset();

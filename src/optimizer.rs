@@ -1,9 +1,6 @@
-
-pub struct Optimizer {
-    
-}
+pub struct Optimizer {}
 impl Optimizer {
     pub fn new() -> Optimizer {
-        return Optimizer{};
+        return Optimizer {};
     }
 }

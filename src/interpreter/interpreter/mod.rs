@@ -30,7 +30,7 @@ pub struct Interpreter {
     kernels: Kernels,
     var_to_val: HashMap<String, Expr>,
     pub graph_root: Option<Node>,
-    pub cfg: Option<ProjectConfig>
+    pub cfg: Option<ProjectConfig>,
 }
 impl Interpreter {
     pub fn new(ast: Vec<AST>, ctx: Arc<CudaContext>, kernels: Kernels) -> Interpreter {
@@ -40,7 +40,7 @@ impl Interpreter {
             kernels,
             var_to_val: HashMap::new(),
             graph_root: None,
-            cfg: None
+            cfg: None,
         };
     }
 
@@ -75,26 +75,22 @@ impl Interpreter {
         return match input {
             Expr::Int(i) => i as f32,
             Expr::Float(f) => f as f32,
-            Expr::InfixOp(l, r, o) => {
-                match o {
-                    Operation::Plus => self.run_value(*l, project) + self.run_value(*r, project),
-                    Operation::Minus => self.run_value(*l, project) - self.run_value(*r, project),
-                    Operation::Multiply => self.run_value(*l, project) * self.run_value(*r, project),
-                    Operation::Divide => self.run_value(*l, project) / self.run_value(*r, project)
-                }
-            }
+            Expr::InfixOp(l, r, o) => match o {
+                Operation::Plus => self.run_value(*l, project) + self.run_value(*r, project),
+                Operation::Minus => self.run_value(*l, project) - self.run_value(*r, project),
+                Operation::Multiply => self.run_value(*l, project) * self.run_value(*r, project),
+                Operation::Divide => self.run_value(*l, project) / self.run_value(*r, project),
+            },
             Expr::Negate(e) => -self.run_value(*e, project),
-            Expr::Field(_, f) => {
-                match f.as_str() {
-                    "width" => project.width as f32,
-                    "height" => project.height as f32,
-                    "fps" => (project.fps.numerator() / project.fps.denominator()) as f32,
-                    _ => unreachable!()
-                }
-            }
+            Expr::Field(_, f) => match f.as_str() {
+                "width" => project.width as f32,
+                "height" => project.height as f32,
+                "fps" => (project.fps.numerator() / project.fps.denominator()) as f32,
+                _ => unreachable!(),
+            },
             Expr::NodeRef(n) => self.run_value(self.var_to_val[&n].clone(), project),
-            _ => unreachable!()
-        }
+            _ => unreachable!(),
+        };
     }
     fn run_expr(&self, input: Expr, project: ProjectConfig) -> Node {
         return match input {
@@ -105,7 +101,9 @@ impl Interpreter {
                     Expr::NodeRef(n) => self.var_to_val[&n].clone(),
                     e => e,
                 };
-                let Expr::Node(_, p) = split else { unreachable!() };
+                let Expr::Node(_, p) = split else {
+                    unreachable!()
+                };
                 let (first, second) = Split::new(
                     self.run_expr(p["input"].clone(), project),
                     self.run_value(p["at"].clone(), project) as f64,
@@ -113,7 +111,7 @@ impl Interpreter {
                 match f.as_str() {
                     "first" => first,
                     "second" => second,
-                    _ => unreachable!()
+                    _ => unreachable!(),
                 }
             }
             Expr::Node(name, p) => {
@@ -122,7 +120,9 @@ impl Interpreter {
                 let stream = || self.ctx.new_stream().unwrap();
                 match name.as_str() {
                     "LOAD" => {
-                        let Expr::Str(file) = &p["file"] else { unreachable!() };
+                        let Expr::Str(file) = &p["file"] else {
+                            unreachable!()
+                        };
                         Node::Load(Load::new(file, self.kernels.nv12_to_422.clone(), stream()))
                     }
                     "TRIM" => Node::Trim(Trim::new(
@@ -184,13 +184,19 @@ impl Interpreter {
                         stream(),
                     )),
                     "TRANSITION" => {
-                        let Expr::BuiltIn(kind) = &p["kind"] else { unreachable!() };
+                        let Expr::BuiltIn(kind) = &p["kind"] else {
+                            unreachable!()
+                        };
                         let kind = match kind.as_str() {
                             "CROSSFADE" => TransitionKind::Crossfade,
                             "DIP_TO_BLACK" => TransitionKind::DipToBlack,
-                            "WIPE_LEFT_TO_RIGHT" => TransitionKind::Wipe(WipeDirection::LeftToRight),
-                            "WIPE_RIGHT_TO_LEFT" => TransitionKind::Wipe(WipeDirection::RightToLeft),
-                            _ => unreachable!()
+                            "WIPE_LEFT_TO_RIGHT" => {
+                                TransitionKind::Wipe(WipeDirection::LeftToRight)
+                            }
+                            "WIPE_RIGHT_TO_LEFT" => {
+                                TransitionKind::Wipe(WipeDirection::RightToLeft)
+                            }
+                            _ => unreachable!(),
                         };
                         Node::Transition(Transition::new(
                             node("a"),
@@ -201,11 +207,11 @@ impl Interpreter {
                             stream(),
                         ))
                     }
-                    _ => unreachable!()
+                    _ => unreachable!(),
                 }
             }
-            _ => unreachable!()
-        }
+            _ => unreachable!(),
+        };
     }
     pub fn run(&mut self) {
         let project_config = self.project_config();
@@ -215,7 +221,7 @@ impl Interpreter {
                 AST::Assign(s, n) => {
                     self.var_to_val.insert(s.clone(), n.clone());
                 }
-                _ => continue
+                _ => continue,
             }
         }
         let (file, input) = self
@@ -223,11 +229,16 @@ impl Interpreter {
             .iter()
             .find_map(|statement| match statement {
                 AST::Expr(Expr::Node(name, params)) if name == "OUTPUT" => Some((
-                    match params.get("file").expect("OUTPUT: missing parameter `file`") {
+                    match params
+                        .get("file")
+                        .expect("OUTPUT: missing parameter `file`")
+                    {
                         Expr::Str(s) => s.clone(),
-                        _ => unreachable!()
+                        _ => unreachable!(),
                     },
-                    params.get("input").expect("OUTPUT: missing parameter `input`"),
+                    params
+                        .get("input")
+                        .expect("OUTPUT: missing parameter `input`"),
                 )),
                 _ => None,
             })

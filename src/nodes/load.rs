@@ -1,11 +1,12 @@
+use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, HashOutput, Recycler, node::Timings};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
     PushKernelArg, sys,
 };
+use ffmpeg::codec::Id;
 use ffmpeg::{
-    Packet, Rational,
-    ffi,
+    Packet, Rational, ffi,
     format::{Pixel, input},
     media::Type,
     software::scaling::{context::Context as Scaler, flag::Flags},
@@ -13,11 +14,10 @@ use ffmpeg::{
 };
 use ffmpeg_next as ffmpeg;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr;
 use std::sync::Arc;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Instant, SystemTime};
-use ffmpeg::codec::Id;
 
 /// An ffmpeg CUDA device wrapping our own context, so ffmpeg's frames live in memory our kernels
 /// can read. ffmpeg doesn't destroy a context it was handed, so cudarc keeps ownership.
@@ -61,6 +61,7 @@ struct Decoding {
     w: u32,
     h: u32,
     fps: Rational,
+    frames: u64,
     eof: bool,
 }
 pub struct Load {
@@ -76,7 +77,13 @@ pub struct Load {
     time: Timings,
 }
 /// Copies `rows` rows of `row_len` bytes from a frame plane, dropping stride padding.
-fn copy_plane(planes: &mut Recycler, f: &Video, plane: usize, row_len: usize, rows: usize) -> Arc<[u8]> {
+fn copy_plane(
+    planes: &mut Recycler,
+    f: &Video,
+    plane: usize,
+    row_len: usize,
+    rows: usize,
+) -> Arc<[u8]> {
     let (stride, data) = (f.stride(plane), f.data(plane));
     return planes.make(row_len * rows, |out| {
         for (r, row) in out.chunks_exact_mut(row_len).enumerate() {
@@ -86,7 +93,13 @@ fn copy_plane(planes: &mut Recycler, f: &Video, plane: usize, row_len: usize, ro
 }
 
 /// Turns a 4:2:0 chroma plane into a 4:2:2 one by repeating each row.
-fn upsample_rows(planes: &mut Recycler, f: &Video, plane: usize, row_len: usize, rows: usize) -> Arc<[u8]> {
+fn upsample_rows(
+    planes: &mut Recycler,
+    f: &Video,
+    plane: usize,
+    row_len: usize,
+    rows: usize,
+) -> Arc<[u8]> {
     let (stride, data) = (f.stride(plane), f.data(plane));
     return planes.make(row_len * rows, |out| {
         for (r, row) in out.chunks_exact_mut(row_len).enumerate() {
@@ -197,7 +210,12 @@ fn gpu_planes(
     }
     let (cw_i, h_i) = (cw as i32, h as i32);
     let mut b = stream.launch_builder(cuda_fn);
-    b.arg(&uv_ptr).arg(&uv_pitch).arg(&cw_i).arg(&h_i).arg(&mut g.u).arg(&mut g.v);
+    b.arg(&uv_ptr)
+        .arg(&uv_pitch)
+        .arg(&cw_i)
+        .arg(&h_i)
+        .arg(&mut g.u)
+        .arg(&mut g.v);
     unsafe { b.launch(LaunchConfig::for_num_elems((cw * hu) as u32)) }.unwrap();
 
     let y = planes.make(wu * hu, |out| {
@@ -261,18 +279,19 @@ impl Load {
             _ => None,
         };
 
-        let hw = name.and_then(ffmpeg::decoder::find_by_name).and_then(|codec| {
-            let mut ctx = ffmpeg::codec::context::Context::from_parameters(params.clone()).ok()?;
-            // with a device attached, cuvid hands back frames in GPU memory instead of downloading them
-            if let Some(dev) = cuda_device(self.stream.context()) {
-                unsafe { (*ctx.as_mut_ptr()).hw_device_ctx = dev };
-            }
-            ctx.decoder().open_as(codec).ok()?.video().ok()
-        });
+        let hw = name
+            .and_then(ffmpeg::decoder::find_by_name)
+            .and_then(|codec| {
+                let mut ctx =
+                    ffmpeg::codec::context::Context::from_parameters(params.clone()).ok()?;
+                // with a device attached, cuvid hands back frames in GPU memory instead of downloading them
+                if let Some(dev) = cuda_device(self.stream.context()) {
+                    unsafe { (*ctx.as_mut_ptr()).hw_device_ctx = dev };
+                }
+                ctx.decoder().open_as(codec).ok()?.video().ok()
+            });
         let decoder = match hw {
-            Some(d) => {
-                d
-            }
+            Some(d) => d,
             None => {
                 let mut ctx = ffmpeg::codec::context::Context::from_parameters(params).unwrap();
                 ctx.set_threading(ffmpeg::codec::threading::Config::kind(
@@ -282,6 +301,9 @@ impl Load {
             }
         };
         let (w, h) = (decoder.width(), decoder.height());
+        // duration() is in AV_TIME_BASE (us)
+        let frames = ictx.duration().max(0) as u64 * fps.numerator() as u64
+            / (fps.denominator() as u64 * 1_000_000);
 
         return Decoding {
             ictx,
@@ -291,6 +313,7 @@ impl Load {
             w,
             h,
             fps,
+            frames,
             eof: false,
         };
     }
@@ -355,8 +378,9 @@ impl Load {
                 } else {
                     // e.g. 10-bit video: download as-is and convert on the CPU
                     let mut sw = Video::empty();
-                    let ret =
-                        unsafe { ffi::av_hwframe_transfer_data(sw.as_mut_ptr(), decoded.as_ptr(), 0) };
+                    let ret = unsafe {
+                        ffi::av_hwframe_transfer_data(sw.as_mut_ptr(), decoded.as_ptr(), 0)
+                    };
                     assert!(ret >= 0, "could not download a decoded frame");
                     cpu_planes(&mut self.planes, &mut s.scaler, &sw, s.w, s.h)
                 };
@@ -386,24 +410,40 @@ impl Load {
         }
     }
 }
+impl Load {
+    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![1.0];
+    }
+}
 impl BlankNode for Load {
     fn fps(&mut self) -> Rational {
         if self.state.is_none() {
             let t0 = Instant::now();
             self.state = Some(self.open());
-            self.time.0 += t0.elapsed().as_millis() as u32;
+            self.time.0 += t0.elapsed().as_micros() as u64;
         }
         return self.state.as_ref().unwrap().fps;
+    }
+    fn frame_count(&mut self) -> u64 {
+        self.fps();
+        return self.state.as_ref().unwrap().frames;
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
         let f = self.decode();
-        self.time.0 += t0.elapsed().as_millis() as u32;
+        self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += f.is_some() as u32;
         return f;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("load", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("load", self.cost_features().len());
     }
     fn reset(&mut self) {
         self.state = None;

@@ -4,11 +4,13 @@ use std::{
     time::Instant,
 };
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings};
+use crate::cost_weights;
+use crate::nodes::{
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
+};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig};
 use ffmpeg_next::Rational;
-
 pub struct ColorChange {
     pub(crate) input: Box<Node>,
     cuda_fn: CudaFunction,
@@ -22,7 +24,7 @@ pub struct ColorChange {
     primed: bool,
     pool: PinnedPool,
     time: Timings,
-    input_ms: u32,
+    input_us: u64,
 }
 
 impl ColorChange {
@@ -44,13 +46,10 @@ impl ColorChange {
             on_gpu: None,
             primed: false,
             time: Timings(0, 0),
-            input_ms: 0,
+            input_us: 0,
         };
     }
 
-    /// Queues the upload of one plane, the kernel on it, and the download of the result.
-    /// Returns without waiting for any of it.
-    /// `is_chroma` selects the U/V formula (centered on 128) over the luma one.
     fn run_plane(&mut self, plane: &[u8], is_chroma: bool) -> Plane {
         let cuda_in = self.pool.upload(plane);
         let mut buff = self.cuda_stream.alloc_zeros::<u8>(plane.len()).unwrap();
@@ -70,11 +69,10 @@ impl ColorChange {
         return result;
     }
 
-    /// Pulls the next input frame and sends it to the GPU. `None` when the input has ended.
     fn launch(&mut self) -> Option<GpuFrame> {
         let t1 = Instant::now();
         let f = self.input.next_frame();
-        self.input_ms += t1.elapsed().as_millis() as u32;
+        self.input_us += t1.elapsed().as_micros() as u64;
         let f = f?;
         let y = self.run_plane(&f.y, false);
         let u = self.run_plane(&f.u, true);
@@ -82,10 +80,16 @@ impl ColorChange {
         let a = f.a.map(Plane::Host);
         return Some(self.pool.seal(f.width, f.height, y, u, v, a));
     }
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![self.strength, 1.0];
+    }
 }
 impl BlankNode for ColorChange {
     fn fps(&mut self) -> Rational {
         return self.input.fps();
+    }
+    fn frame_count(&mut self) -> u64 {
+        return self.input.frame_count();
     }
     fn get_hash(&self) -> HashOutput {
         return self.hash;
@@ -107,7 +111,7 @@ impl BlankNode for ColorChange {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        self.input_ms = 0;
+        self.input_us = 0;
         if !self.primed {
             // the first call has nothing waiting, so it pays for a full frame
             self.ready = self.launch().map(|g| self.pool.finish(g));
@@ -120,10 +124,17 @@ impl BlankNode for ColorChange {
             self.on_gpu = self.launch(); // 3. send the one after that to the GPU
             self.time.1 += 1;
         }
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
         return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, _megapixel_count: f32) -> f32 {
+        let kernel_cost = cost_weights::eval("color_change", &self.cost_features());
+        return _megapixel_count * kernel_cost;
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("color_change", self.cost_features().len());
     }
 }

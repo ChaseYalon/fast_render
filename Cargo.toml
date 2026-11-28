@@ -9,6 +9,7 @@ ffmpeg-next = "*"
 itertools = "0.15.0"
 rand = "0.10.3"
 dhat = "0.3"
+serde_json = "1"
 
 [features]
 instrument = []

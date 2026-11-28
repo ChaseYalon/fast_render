@@ -1,10 +1,15 @@
 use std::{
-    hash::{DefaultHasher, Hash, Hasher}, sync::Arc, time::Instant,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+    time::Instant,
 };
 
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings};
+use crate::cost_weights;
+use crate::nodes::{
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
+};
 
 /// Gaussian blur of the whole frame.
 pub struct Blur {
@@ -23,8 +28,8 @@ pub struct Blur {
     pool: PinnedPool,
     scratch: [Option<(CudaSlice<u8>, CudaSlice<u8>)>; 4],
     time: Timings,
-    // time spent pulling input frames during the current next_frame, ms
-    input_ms: u32,
+    // time spent pulling input frames during the current next_frame, us
+    input_us: u64,
 }
 
 fn gaussian(sigma: f32) -> (Vec<f32>, i32) {
@@ -63,14 +68,17 @@ impl Blur {
             primed: false,
             scratch: [None, None, None, None],
             time: Timings(0, 0),
-            input_ms: 0,
+            input_us: 0,
         };
     }
 
     fn run_plane(&mut self, slot: usize, plane: &[u8], w: i32, h: i32, chroma: bool) -> Plane {
         let s = &self.stream;
         let len = plane.len();
-        if self.scratch[slot].as_ref().is_none_or(|(t, _)| t.len() != len) {
+        if self.scratch[slot]
+            .as_ref()
+            .is_none_or(|(t, _)| t.len() != len)
+        {
             // the kernel writes every byte, so the buffers don't need zeroing
             let alloc = || unsafe { s.alloc::<u8>(len) }.unwrap();
             self.scratch[slot] = Some((alloc(), alloc()));
@@ -114,10 +122,15 @@ impl Blur {
         return result;
     }
 
+    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a*sigma + b).
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![self.sigma, 1.0];
+    }
+
     fn launch(&mut self) -> Option<GpuFrame> {
         let t1 = Instant::now();
         let f = self.input.next_frame();
-        self.input_ms += t1.elapsed().as_millis() as u32;
+        self.input_us += t1.elapsed().as_micros() as u64;
         let f = f?;
         let w = f.width as i32;
         let h = f.height as i32;
@@ -140,6 +153,9 @@ impl BlankNode for Blur {
     fn fps(&mut self) -> ffmpeg_next::Rational {
         return self.input.fps();
     }
+    fn frame_count(&mut self) -> u64 {
+        return self.input.frame_count();
+    }
     fn get_hash(&self) -> HashOutput {
         return self.hash;
     }
@@ -153,7 +169,7 @@ impl BlankNode for Blur {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        self.input_ms = 0;
+        self.input_us = 0;
         if !self.primed {
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
@@ -161,14 +177,22 @@ impl BlankNode for Blur {
         }
         let out = self.ready.take();
         if out.is_some() {
-            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); 
+            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
             self.time.1 += 1;
         }
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
         return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        // us per frame per megapixel = weights · features, weights fit by `--tune`
+        let kernel_cost = cost_weights::eval("blur", &self.cost_features());
+        return megapixel_count * kernel_cost;
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("blur", self.cost_features().len());
     }
 }

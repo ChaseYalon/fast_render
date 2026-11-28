@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext};
-use ffmpeg_next::Rational;
 use crate::nodes::Node;
 use crate::nodes::pancake::Pancake;
 use crate::{Kernels, interpreter::GraphBuilder};
+use cudarc::driver::CudaContext;
+use ffmpeg_next::Rational;
 fn setup() -> (GraphBuilder, Kernels, Arc<CudaContext>) {
     let ctx = CudaContext::new(0).unwrap();
     let k = Kernels::new(&ctx);
@@ -20,7 +20,8 @@ fn project_setup() {
 #[test]
 fn test1() {
     let (builder, kernels, c) = setup();
-    let (o, c) = builder.build(r#"
+    let (o, c) = builder.build(
+        r#"
         PROJECT(width=1920, height=1080, fps=30);
         l1=LOAD(file="vid1.mp4");
         l2=LOAD(file="vid2.mp4");
@@ -28,7 +29,11 @@ fn test1() {
         cr1=CROP(input=l2, left_x=9, left_y=90, right_x=15, right_y=140);
         c1=PANCAKE(bottom=t1, top=cr1);
         OUTPUT(file="temp.mp4", input=c1);
-    "#.to_string(), c, kernels);
+    "#
+        .to_string(),
+        c,
+        kernels,
+    );
     if let Node::Output(o) = o {
         assert!(o.config == c);
         assert!(o.output_file_name == "temp.mp4");

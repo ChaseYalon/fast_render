@@ -13,4 +13,6 @@ pub mod transform;
 pub mod transition;
 pub mod trim;
 
-pub(crate) use crate::nodes::node::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, Recycler};
+pub(crate) use crate::nodes::node::{
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, Recycler,
+};

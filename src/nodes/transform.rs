@@ -2,6 +2,7 @@ use std::{hash::DefaultHasher, sync::Arc, time::Instant};
 
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
+use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 use std::hash::{Hash, Hasher};
 pub struct TransformConfig {
@@ -38,7 +39,7 @@ pub struct Transform {
     primed: bool,
     pool: PinnedPool,
     time: Timings,
-    input_ms: u32,
+    input_us: u64,
 }
 
 impl Transform {
@@ -60,8 +61,41 @@ impl Transform {
             on_gpu: None,
             primed: false,
             time: Timings(0, 0),
-            input_ms: 0,
+            input_us: 0,
         };
+    }
+}
+
+impl Transform {
+    /// [1, coverage, coverage * |sin 2θ|, coverage / scale_factor]
+    pub fn cost_features(&self) -> Vec<f32> {
+        let cov = self.coverage(1920.0, 1080.0);
+        let sin2 = (2.0 * self.config.deg_of_rot.to_radians()).sin().abs();
+        return vec![1.0, cov, cov * sin2, cov / self.config.scale_factor];
+    }
+
+    /// Fraction of a w x h output that maps inside the source (same math as the kernel),
+    /// sampled on a 64x36 grid.
+    fn coverage(&self, w: f32, h: f32) -> f32 {
+        let c = &self.config;
+        let (sin_t, cos_t) = c.deg_of_rot.to_radians().sin_cos();
+        let (gx, gy) = (64, 36);
+        let mut inside = 0;
+        for i in 0..gx {
+            for j in 0..gy {
+                let x = (i as f32 + 0.5) * w / gx as f32;
+                let y = (j as f32 + 0.5) * h / gy as f32;
+                let x = c.scale_x + (x - c.scale_x) / c.scale_factor;
+                let y = c.scale_y + (y - c.scale_y) / c.scale_factor;
+                let (dx, dy) = (x - c.rot_x, y - c.rot_y);
+                let sx = c.rot_x + cos_t * dx + sin_t * dy - c.trans_x;
+                let sy = c.rot_y - sin_t * dx + cos_t * dy - c.trans_y;
+                if sx >= 0.0 && sy >= 0.0 && sx <= w - 1.0 && sy <= h - 1.0 {
+                    inside += 1;
+                }
+            }
+        }
+        return inside as f32 / (gx * gy) as f32;
     }
 }
 
@@ -86,9 +120,12 @@ impl BlankNode for Transform {
     fn fps(&mut self) -> ffmpeg_next::Rational {
         return self.input.fps();
     }
+    fn frame_count(&mut self) -> u64 {
+        return self.input.frame_count();
+    }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        self.input_ms = 0;
+        self.input_us = 0;
         if !self.primed {
             // the first call has nothing waiting, so it pays for a full frame
             self.ready = self.launch().map(|g| self.pool.finish(g));
@@ -101,11 +138,17 @@ impl BlankNode for Transform {
             self.on_gpu = self.launch(); // 3. send the one after that to the GPU
             self.time.1 += 1;
         }
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
         return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("transform", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("transform", self.cost_features().len());
     }
 }
 
@@ -116,7 +159,7 @@ impl Transform {
         {
             let t1 = Instant::now();
             let f = self.input.next_frame();
-            self.input_ms += t1.elapsed().as_millis() as u32;
+            self.input_us += t1.elapsed().as_micros() as u64;
             let f = f?;
             let in_y = self.pool.upload(&f.y);
             let in_u = self.pool.upload(&f.u);

@@ -1,6 +1,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
+use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
 
 pub struct Trim {
@@ -27,6 +28,13 @@ impl Trim {
     }
 }
 
+impl Trim {
+    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![1.0];
+    }
+}
+
 impl BlankNode for Trim {
     fn node_hash(&mut self) {
         self.input.node_hash();
@@ -42,13 +50,22 @@ impl BlankNode for Trim {
     fn fps(&mut self) -> ffmpeg_next::Rational {
         return self.input.fps();
     }
+    fn frame_count(&mut self) -> u64 {
+        let fps = self.fps();
+        let at = |s: usize| (s as u64 * fps.numerator() as u64 / fps.denominator() as u64);
+        return self
+            .input
+            .frame_count()
+            .min(at(self.end_time))
+            .saturating_sub(at(self.start_time));
+    }
     fn reset(&mut self) {
         self.input.reset();
         self.frame_at = 0;
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        let mut input_ms = 0;
+        let mut input_us = 0;
         let start_target_frame =
             self.start_time * self.fps().numerator() as usize / self.fps().denominator() as usize;
         let end_target_frame =
@@ -65,12 +82,18 @@ impl BlankNode for Trim {
         self.frame_at += 1;
         // if the input ends before end_time, this is None and the trim ends with it
         let f = self.input.next_frame();
-        input_ms += t1.elapsed().as_millis() as u32;
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(input_ms);
+        input_us += t1.elapsed().as_micros() as u64;
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
         self.time.1 += f.is_some() as u32;
         return f;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("trim", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("trim", self.cost_features().len());
     }
 }

@@ -9,7 +9,10 @@ fn lex(src: &str) -> Vec<Tokens> {
 fn error(src: &str) -> String {
     let src = src.to_string();
     let payload = std::panic::catch_unwind(move || lex(&src)).expect_err("lexer did not panic");
-    payload.downcast_ref::<String>().expect("panic message was not a String").clone()
+    payload
+        .downcast_ref::<String>()
+        .expect("panic message was not a String")
+        .clone()
 }
 
 fn id(s: &str) -> Tokens {
@@ -38,7 +41,10 @@ fn whitespace_only_gives_no_tokens() {
 
 #[test]
 fn whitespace_separates_tokens() {
-    assert_eq!(lex("a\tb\r\nc  d"), vec![id("a"), id("b"), id("c"), id("d")]);
+    assert_eq!(
+        lex("a\tb\r\nc  d"),
+        vec![id("a"), id("b"), id("c"), id("d")]
+    );
 }
 
 // ---------- punctuation and operators ----------
@@ -206,7 +212,10 @@ fn largest_int_fits() {
 #[test]
 fn int_overflow_is_an_error() {
     let err = error("9223372036854775808");
-    assert!(err.starts_with("line 1: invalid int `9223372036854775808`"), "{err}");
+    assert!(
+        err.starts_with("line 1: invalid int `9223372036854775808`"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -360,7 +369,9 @@ fn statement_with_named_args() {
 #[test]
 fn multiple_statements_with_string_and_field_access() {
     assert_eq!(
-        lex("l3 = LOAD(file=\"media/vid3.mp4\");\nfps_c1 = FPS_CHANGE(input=l3, new_fps=config.fps);\n"),
+        lex(
+            "l3 = LOAD(file=\"media/vid3.mp4\");\nfps_c1 = FPS_CHANGE(input=l3, new_fps=config.fps);\n"
+        ),
         vec![
             id("l3"),
             Assign,

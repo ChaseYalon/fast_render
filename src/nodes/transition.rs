@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
     time::Instant,
@@ -8,6 +7,7 @@ use std::{
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use ffmpeg_next::Rational;
 
+use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
 
 #[derive(Clone, Copy, Hash)]
@@ -31,17 +31,16 @@ pub struct Transition {
     cuda_fn: CudaFunction,
     stream: Arc<CudaStream>,
     hash: HashOutput,
-    queue: VecDeque<Frame>,
-    primed: bool,
+    // (frames of `a` before the blend starts, frames blended), from the inputs' frame counts
+    window: Option<(u64, u64)>,
+    a_index: u64,
     a_done: bool,
-    blend_total: Option<usize>,
-    blend_index: usize,
     ready: Option<Frame>,
     on_gpu: Option<GpuFrame>,
     pipeline_primed: bool,
     pool: PinnedPool,
     time: Timings,
-    input_ms: u32,
+    input_us: u64,
 }
 
 impl Transition {
@@ -65,20 +64,22 @@ impl Transition {
             on_gpu: None,
             pipeline_primed: false,
             hash: 0,
-            queue: VecDeque::new(),
-            primed: false,
+            window: None,
+            a_index: 0,
             a_done: false,
-            blend_total: None,
-            blend_index: 0,
             time: Timings(0, 0),
-            input_ms: 0,
+            input_us: 0,
         };
     }
 
     fn pull(&mut self, from_b: bool) -> Option<Frame> {
         let t1 = Instant::now();
-        let f = if from_b { self.b.next_frame() } else { self.a.next_frame() };
-        self.input_ms += t1.elapsed().as_millis() as u32;
+        let f = if from_b {
+            self.b.next_frame()
+        } else {
+            self.a.next_frame()
+        };
+        self.input_us += t1.elapsed().as_micros() as u64;
         return f;
     }
 
@@ -91,8 +92,10 @@ impl Transition {
         let len = a.y.len();
         let s = &self.stream;
         // repeat_n has an exact length, so collecting into an Arc allocates once
-        let a_alpha = a.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
-        let b_alpha = b.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
+        let a_alpha =
+            a.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
+        let b_alpha =
+            b.a.unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
 
         let y_a = self.pool.upload(&a.y);
         let u_a = self.pool.upload(&a.u);
@@ -150,55 +153,65 @@ impl Transition {
         return self.pool.seal(a.width, a.height, y, u, v, Some(alpha));
     }
 
+    /// Plays `a` until the overlap, then blends `a` with `b` frame by frame, then plays the rest of `b`.
     fn launch(&mut self) -> Option<GpuFrame> {
+        if self.window.is_none() {
+            let fps = self.fps();
+            let overlap = self.seconds as u64 * fps.numerator() as u64 / fps.denominator() as u64;
+            let a_len = self.a.frame_count();
+            let blended = overlap.min(a_len);
+            self.window = Some((a_len - blended, blended));
+        }
+        let (start, blended) = self.window.unwrap();
         if !self.a_done {
-            if !self.primed {
-                let fps = self.fps();
-                let overlap =
-                    self.seconds * fps.numerator() as usize / fps.denominator() as usize;
-                while self.queue.len() < overlap {
-                    match self.pull(false) {
-                        Some(f) => self.queue.push_back(f),
-                        None => {
-                            self.a_done = true;
-                            break;
-                        }
-                    }
+            if let Some(a_frame) = self.pull(false) {
+                self.a_index += 1;
+                if self.a_index <= start {
+                    return Some(GpuFrame::from_host(a_frame));
                 }
-                self.primed = true;
-            }
-            if !self.a_done {
-                match self.pull(false) {
-                    Some(f) => {
-                        self.queue.push_back(f);
-                        return self.queue.pop_front().map(GpuFrame::from_host);
+                return Some(match self.pull(true) {
+                    Some(b_frame) => {
+                        // only blended frames cost anything, so they're the frames time() counts
+                        self.time.1 += 1;
+                        // min: `a` can run a frame past its estimated length
+                        let progress =
+                            ((self.a_index - start) as f32 / (blended + 1) as f32).min(1.0);
+                        self.blend(a_frame, b_frame, progress)
                     }
-                    None => self.a_done = true,
-                }
+                    // `b` ended inside the overlap, so the rest of `a` plays unblended
+                    None => GpuFrame::from_host(a_frame),
+                });
             }
+            self.a_done = true;
         }
-        let total = *self.blend_total.get_or_insert(self.queue.len());
+        return self.pull(true).map(GpuFrame::from_host);
+    }
+}
 
-        match self.queue.pop_front() {
-            Some(a_frame) => match self.pull(true) {
-                Some(b_frame) => {
-                    self.blend_index += 1;
-                    let progress = self.blend_index as f32 / (total + 1) as f32;
-                    return Some(self.blend(a_frame, b_frame, progress));
-                }
-                // `b` ended inside the overlap, so the rest of `a` plays unblended
-                None => return Some(GpuFrame::from_host(a_frame)),
-            },
-            None => return self.pull(true).map(GpuFrame::from_host),
-        }
+impl Transition {
+    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
+    /// Note: for Transition, cost and time() are per *blended* frame (seconds * fps of them);
+    /// the frames outside the overlap pass straight through and cost ~0.
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![1.0];
     }
 }
 
 impl BlankNode for Transition {
     fn fps(&mut self) -> Rational {
         let fps = self.a.fps();
-        assert_eq!(fps, self.b.fps(), "transition inputs must have the same fps");
+        assert_eq!(
+            fps,
+            self.b.fps(),
+            "transition inputs must have the same fps"
+        );
         return fps;
+    }
+    fn frame_count(&mut self) -> u64 {
+        let fps = self.fps();
+        let overlap = self.seconds as u64 * fps.numerator() as u64 / fps.denominator() as u64;
+        let (a, b) = (self.a.frame_count(), self.b.frame_count());
+        return a + b - overlap.min(a).min(b);
     }
     fn get_hash(&self) -> HashOutput {
         return self.hash;
@@ -217,18 +230,16 @@ impl BlankNode for Transition {
     fn reset(&mut self) {
         self.a.reset();
         self.b.reset();
-        self.queue.clear();
-        self.primed = false;
+        self.window = None;
+        self.a_index = 0;
         self.a_done = false;
-        self.blend_total = None;
-        self.blend_index = 0;
         self.ready = None;
         self.on_gpu = None;
         self.pipeline_primed = false;
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        self.input_ms = 0;
+        self.input_us = 0;
         if !self.pipeline_primed {
             self.ready = self.launch().map(|g| self.pool.finish(g));
             self.on_gpu = self.launch();
@@ -238,12 +249,17 @@ impl BlankNode for Transition {
         if out.is_some() {
             self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
             self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-            self.time.1 += 1;
         }
-        self.time.0 += (t0.elapsed().as_millis() as u32).saturating_sub(self.input_ms);
+        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
         return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("transition", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("transition", self.cost_features().len());
     }
 }

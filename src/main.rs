@@ -1,16 +1,18 @@
-mod nodes;
-mod project;
-mod interpreter;
+mod cost_weights;
 mod fuzzer;
+mod interpreter;
+mod nodes;
 mod optimizer;
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::{env, fs};
-use cudarc::driver::{CudaContext, CudaFunction};
-use cudarc::nvrtc;
-use std::sync::Arc;
+mod project;
+mod tuner;
 use crate::fuzzer::Fuzzer;
 use crate::interpreter::GraphBuilder;
 use crate::nodes::{BlankNode, Node};
+use cudarc::driver::{CudaContext, CudaFunction};
+use cudarc::nvrtc;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs};
 
 #[derive(Clone)]
 pub struct Kernels {
@@ -36,7 +38,11 @@ impl Kernels {
     pub fn new(ctx: &Arc<CudaContext>) -> Kernels {
         let kernels = Kernels {
             color_change: Self::load(ctx, include_str!("kernels/color_change.cu"), "color_change"),
-            transform: Self::load(ctx, include_str!("kernels/transform.cu"), "transform_macropixel"),
+            transform: Self::load(
+                ctx,
+                include_str!("kernels/transform.cu"),
+                "transform_macropixel",
+            ),
             pancake: Self::load(ctx, include_str!("kernels/pancake.cu"), "pancake"),
             blur: Self::load(ctx, include_str!("kernels/blur.cu"), "blur"),
             saturation: Self::load(
@@ -53,8 +59,6 @@ impl Kernels {
     }
 }
 
-/// Prints count, mean and median of `times_ns`. All the maths is done in
-/// nanoseconds; values are only converted to seconds when printed.
 fn print_stats(label: &str, times_ns: &[u128]) {
     let count = times_ns.len();
     if count == 0 {
@@ -108,7 +112,7 @@ fn main() {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
     #[cfg(feature = "instrument")]
-    println!("[LOG] Instrumentation enabled");  
+    println!("[LOG] Instrumentation enabled");
     let cuda_ctx = CudaContext::new(0).unwrap();
     let kernels = Kernels::new(&cuda_ctx);
     let args: Vec<String> = env::args().collect();
@@ -160,7 +164,7 @@ fn main() {
                         .duration_since(UNIX_EPOCH)
                         .expect("System time is before the Unix epoch")
                         .as_nanos();
-                    println!("[LOG] Hot Time: {}", (end - start )/ 1e9 as u128);
+                    println!("[LOG] Hot Time: {}", (end - start) / 1e9 as u128);
                     #[cfg(feature = "instrument")]
                     print_times("hot run", &mut o, end - start);
                     hot_times.push(end - start)
@@ -173,6 +177,12 @@ fn main() {
         }
         print_stats("Cold runs", &cold_times);
         print_stats("Hot runs", &hot_times);
+        return;
+    }
+    if args[1] == "--tune" {
+        let train = args.get(2).map_or(15, |a| a.parse().unwrap());
+        let eval = args.get(3).map_or(0, |a| a.parse().unwrap());
+        tuner::run(&cuda_ctx, &kernels, train, eval);
         return;
     }
 

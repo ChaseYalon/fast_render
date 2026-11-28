@@ -27,7 +27,10 @@ pub struct Lexer {
 
 impl Lexer {
     pub fn new(input: String) -> Lexer {
-        return Lexer { input, toks: vec![] };
+        return Lexer {
+            input,
+            toks: vec![],
+        };
     }
 
     /// Consumes chars while `pred` holds, appending them to `buff`.

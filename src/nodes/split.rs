@@ -4,6 +4,7 @@ use std::{
     rc::Rc,
 };
 
+use crate::cost_weights;
 use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings, trim::Trim};
 use ffmpeg_next::Rational;
 
@@ -21,7 +22,7 @@ pub struct Split {
     input: Rc<RefCell<Option<Node>>>,
     at_seconds: usize,
     pub(crate) side: Side,
-    trim: Option<Trim>,
+    pub(crate) trim: Option<Trim>,
     hash: HashOutput,
 }
 
@@ -36,7 +37,10 @@ impl Split {
             trim: None,
             hash: 0,
         };
-        return (Node::Split(half(Side::First)), Node::Split(half(Side::Second)));
+        return (
+            Node::Split(half(Side::First)),
+            Node::Split(half(Side::Second)),
+        );
     }
 
     fn trim(&mut self) -> &mut Trim {
@@ -53,6 +57,11 @@ impl Split {
             });
         }
         return self.trim.as_mut().unwrap();
+    }
+
+    /// Shape of the cost: kernel_cost = Σ weight_i * feature_i (here a constant).
+    pub fn cost_features(&self) -> Vec<f32> {
+        return vec![1.0];
     }
 }
 
@@ -82,7 +91,19 @@ impl BlankNode for Split {
     fn fps(&mut self) -> Rational {
         return self.trim().fps();
     }
+    fn frame_count(&mut self) -> u64 {
+        if self.side == Side::First && self.at_seconds == 0 {
+            return 0;
+        }
+        return self.trim().frame_count();
+    }
     fn time(&self) -> Timings {
         return self.trim.as_ref().map_or(Timings(0, 0), |t| t.time());
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return megapixel_count * cost_weights::eval("split", &self.cost_features());
+    }
+    fn fixed_cost(&self) -> f32 {
+        return cost_weights::fixed("split", self.cost_features().len());
     }
 }

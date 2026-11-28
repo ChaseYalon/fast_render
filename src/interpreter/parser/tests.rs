@@ -11,14 +11,20 @@ fn parse(src: &str) -> Vec<AST> {
 fn full_error(src: &str) -> String {
     let src = src.to_string();
     let payload = std::panic::catch_unwind(move || parse(&src)).expect_err("parser did not panic");
-    payload.downcast_ref::<String>().expect("panic message was not a String").clone()
+    payload
+        .downcast_ref::<String>()
+        .expect("panic message was not a String")
+        .clone()
 }
 
 /// A node call as an expression
 fn call(name: &str, params: &[(&str, Expr)]) -> Expr {
     Node(
         name.to_string(),
-        params.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
     )
 }
 
@@ -45,7 +51,9 @@ fn value(src: &str) -> Expr {
 /// The error from parsing `src`, without the `statement 1: ` prefix
 fn error(src: &str) -> String {
     let err = full_error(src);
-    err.strip_prefix("statement 1: ").unwrap_or_else(|| panic!("{err}")).to_string()
+    err.strip_prefix("statement 1: ")
+        .unwrap_or_else(|| panic!("{err}"))
+        .to_string()
 }
 
 fn infix(left: Expr, right: Expr, op: Operation) -> Expr {
@@ -95,7 +103,11 @@ fn bound_node_with_no_params() {
 fn node_with_one_param() {
     assert_eq!(
         parse("l1 = LOAD(file=\"media/vid1.mp4\");"),
-        vec![node(Some("l1"), "LOAD", &[("file", string("media/vid1.mp4"))])]
+        vec![node(
+            Some("l1"),
+            "LOAD",
+            &[("file", string("media/vid1.mp4"))]
+        )]
     );
 }
 
@@ -106,7 +118,11 @@ fn node_with_many_params() {
         vec![node(
             None,
             "PROJECT",
-            &[("width", Int(1920)), ("height", Int(1080)), ("fps", Int(30))]
+            &[
+                ("width", Int(1920)),
+                ("height", Int(1080)),
+                ("fps", Int(30))
+            ]
         )]
     );
 }
@@ -204,7 +220,11 @@ fn each_infix_operator() {
 fn add_and_subtract_are_left_associative() {
     assert_eq!(
         value("1 - 2 + 3"),
-        infix(infix(Int(1), Int(2), Operation::Minus), Int(3), Operation::Plus)
+        infix(
+            infix(Int(1), Int(2), Operation::Minus),
+            Int(3),
+            Operation::Plus
+        )
     );
 }
 
@@ -212,7 +232,11 @@ fn add_and_subtract_are_left_associative() {
 fn multiply_and_divide_are_left_associative() {
     assert_eq!(
         value("8 / 4 * 2"),
-        infix(infix(Int(8), Int(4), Operation::Divide), Int(2), Operation::Multiply)
+        infix(
+            infix(Int(8), Int(4), Operation::Divide),
+            Int(2),
+            Operation::Multiply
+        )
     );
 }
 
@@ -220,11 +244,19 @@ fn multiply_and_divide_are_left_associative() {
 fn multiply_binds_tighter_than_add() {
     assert_eq!(
         value("1 + 2 * 3"),
-        infix(Int(1), infix(Int(2), Int(3), Operation::Multiply), Operation::Plus)
+        infix(
+            Int(1),
+            infix(Int(2), Int(3), Operation::Multiply),
+            Operation::Plus
+        )
     );
     assert_eq!(
         value("1 * 2 + 3"),
-        infix(infix(Int(1), Int(2), Operation::Multiply), Int(3), Operation::Plus)
+        infix(
+            infix(Int(1), Int(2), Operation::Multiply),
+            Int(3),
+            Operation::Plus
+        )
     );
 }
 
@@ -232,7 +264,11 @@ fn multiply_binds_tighter_than_add() {
 fn divide_binds_tighter_than_subtract() {
     assert_eq!(
         value("6 - 4 / 2"),
-        infix(Int(6), infix(Int(4), Int(2), Operation::Divide), Operation::Minus)
+        infix(
+            Int(6),
+            infix(Int(4), Int(2), Operation::Divide),
+            Operation::Minus
+        )
     );
 }
 
@@ -240,11 +276,19 @@ fn divide_binds_tighter_than_subtract() {
 fn parens_override_precedence() {
     assert_eq!(
         value("(1 + 2) * 3"),
-        infix(infix(Int(1), Int(2), Operation::Plus), Int(3), Operation::Multiply)
+        infix(
+            infix(Int(1), Int(2), Operation::Plus),
+            Int(3),
+            Operation::Multiply
+        )
     );
     assert_eq!(
         value("1 - (2 - 3)"),
-        infix(Int(1), infix(Int(2), Int(3), Operation::Minus), Operation::Minus)
+        infix(
+            Int(1),
+            infix(Int(2), Int(3), Operation::Minus),
+            Operation::Minus
+        )
     );
 }
 
@@ -253,7 +297,11 @@ fn mixed_operand_kinds() {
     assert_eq!(
         value("PROJECT.width / 2 - 1.5"),
         infix(
-            infix(field(built_in("PROJECT"), "width"), Int(2), Operation::Divide),
+            infix(
+                field(built_in("PROJECT"), "width"),
+                Int(2),
+                Operation::Divide
+            ),
             Float(1.5),
             Operation::Minus
         )
@@ -275,19 +323,31 @@ fn double_negative() {
 
 #[test]
 fn negated_parens() {
-    assert_eq!(value("-(1 + 2)"), neg(infix(Int(1), Int(2), Operation::Plus)));
+    assert_eq!(
+        value("-(1 + 2)"),
+        neg(infix(Int(1), Int(2), Operation::Plus))
+    );
 }
 
 #[test]
 fn negate_binds_tighter_than_infix() {
     assert_eq!(value("-1 + 2"), infix(neg(Int(1)), Int(2), Operation::Plus));
-    assert_eq!(value("-1 * 2"), infix(neg(Int(1)), Int(2), Operation::Multiply));
+    assert_eq!(
+        value("-1 * 2"),
+        infix(neg(Int(1)), Int(2), Operation::Multiply)
+    );
 }
 
 #[test]
 fn subtracting_a_negative() {
-    assert_eq!(value("1 - -2"), infix(Int(1), neg(Int(2)), Operation::Minus));
-    assert_eq!(value("1 * -2"), infix(Int(1), neg(Int(2)), Operation::Multiply));
+    assert_eq!(
+        value("1 - -2"),
+        infix(Int(1), neg(Int(2)), Operation::Minus)
+    );
+    assert_eq!(
+        value("1 * -2"),
+        infix(Int(1), neg(Int(2)), Operation::Multiply)
+    );
 }
 
 // ---------- assignments and expression statements ----------
@@ -297,7 +357,10 @@ fn assign_plain_values() {
     assert_eq!(parse("x = 5;"), vec![assign("x", Int(5))]);
     assert_eq!(parse("x = \"hi\";"), vec![assign("x", string("hi"))]);
     assert_eq!(parse("x = y;"), vec![assign("x", node_ref("y"))]);
-    assert_eq!(parse("x = PROJECT.fps;"), vec![assign("x", field(built_in("PROJECT"), "fps"))]);
+    assert_eq!(
+        parse("x = PROJECT.fps;"),
+        vec![assign("x", field(built_in("PROJECT"), "fps"))]
+    );
 }
 
 #[test]
@@ -306,7 +369,11 @@ fn assign_an_expression() {
         parse("half = PROJECT.width / 2;"),
         vec![assign(
             "half",
-            infix(field(built_in("PROJECT"), "width"), Int(2), Operation::Divide)
+            infix(
+                field(built_in("PROJECT"), "width"),
+                Int(2),
+                Operation::Divide
+            )
         )]
     );
 }
@@ -341,14 +408,20 @@ fn nested_node() {
         value("TRIM(input=LOAD(file=\"a.mp4\"), start=1)"),
         call(
             "TRIM",
-            &[("input", call("LOAD", &[("file", string("a.mp4"))])), ("start", Int(1))]
+            &[
+                ("input", call("LOAD", &[("file", string("a.mp4"))])),
+                ("start", Int(1))
+            ]
         )
     );
 }
 
 #[test]
 fn field_of_node() {
-    assert_eq!(value("X(n=1).fps"), field(call("X", &[("n", Int(1))]), "fps"));
+    assert_eq!(
+        value("X(n=1).fps"),
+        field(call("X", &[("n", Int(1))]), "fps")
+    );
 }
 
 #[test]
@@ -397,25 +470,43 @@ fn two_expressions_in_one_statement() {
 
 #[test]
 fn unclosed_empty_param_list() {
-    assert_eq!(error("X("), "expected a parameter name or `)`, found end of input");
-    assert_eq!(error("X(;"), "expected a parameter name or `)`, found Semicolon");
+    assert_eq!(
+        error("X("),
+        "expected a parameter name or `)`, found end of input"
+    );
+    assert_eq!(
+        error("X(;"),
+        "expected a parameter name or `)`, found Semicolon"
+    );
 }
 
 #[test]
 fn positional_params_are_not_allowed() {
-    assert_eq!(error("X(1);"), "expected a parameter name or `)`, found Int(1)");
-    assert_eq!(error("X(a=1, 2);"), "expected a parameter name, found Int(2)");
+    assert_eq!(
+        error("X(1);"),
+        "expected a parameter name or `)`, found Int(1)"
+    );
+    assert_eq!(
+        error("X(a=1, 2);"),
+        "expected a parameter name, found Int(2)"
+    );
 }
 
 #[test]
 fn param_name_can_not_be_all_caps() {
-    assert_eq!(error("X(A=1);"), "expected a parameter name or `)`, found BuiltInIdent(\"A\")");
+    assert_eq!(
+        error("X(A=1);"),
+        "expected a parameter name or `)`, found BuiltInIdent(\"A\")"
+    );
 }
 
 #[test]
 fn trailing_comma_is_not_allowed() {
     assert_eq!(error("X(a=1,);"), "expected a parameter name, found RParen");
-    assert_eq!(error("X(a=1,"), "expected a parameter name, found end of input");
+    assert_eq!(
+        error("X(a=1,"),
+        "expected a parameter name, found end of input"
+    );
 }
 
 #[test]
@@ -427,7 +518,10 @@ fn param_without_assign() {
 
 #[test]
 fn params_without_separator() {
-    assert_eq!(error("X(a=1 b=2);"), "expected `,` or `)`, found Ident(\"b\")");
+    assert_eq!(
+        error("X(a=1 b=2);"),
+        "expected `,` or `)`, found Ident(\"b\")"
+    );
     assert_eq!(error("X(a=1;"), "expected `,` or `)`, found Semicolon");
     assert_eq!(error("X(a=1"), "expected `,` or `)`, found end of input");
 }
@@ -491,7 +585,10 @@ fn dot_without_field_name() {
 
 #[test]
 fn field_name_can_not_be_all_caps_or_a_number() {
-    assert_eq!(error("X(a=b.C);"), "expected a field name, found BuiltInIdent(\"C\")");
+    assert_eq!(
+        error("X(a=b.C);"),
+        "expected a field name, found BuiltInIdent(\"C\")"
+    );
     assert_eq!(error("X(a=b.(c));"), "expected a field name, found LParen");
 }
 
@@ -556,7 +653,8 @@ fn parses_tokens_built_by_hand() {
 #[test]
 fn lang_sample_parses() {
     assert_eq!(
-        parse(r#"
+        parse(
+            r#"
         PROJECT(width=1920, height=1080, fps=30);
 
         l1 = LOAD(file="media/vid1.mp4");
@@ -565,12 +663,17 @@ fn lang_sample_parses() {
         fps_c1 = FPS_CHANGE(input=l3, new_fps=PROJECT.fps);
 
         OUTPUT(file="output.mp4", input=fps_c1);
-        "#),
+        "#
+        ),
         vec![
             node(
                 None,
                 "PROJECT",
-                &[("width", Int(1920)), ("height", Int(1080)), ("fps", Int(30))]
+                &[
+                    ("width", Int(1920)),
+                    ("height", Int(1080)),
+                    ("fps", Int(30))
+                ]
             ),
             node(Some("l1"), "LOAD", &[("file", string("media/vid1.mp4"))]),
             node(Some("l2"), "LOAD", &[("file", string("media/vid2.mp4"))]),
@@ -586,7 +689,10 @@ fn lang_sample_parses() {
             node(
                 None,
                 "OUTPUT",
-                &[("file", string("output.mp4")), ("input", node_ref("fps_c1"))]
+                &[
+                    ("file", string("output.mp4")),
+                    ("input", node_ref("fps_c1"))
+                ]
             ),
         ]
     );

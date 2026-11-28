@@ -1,5 +1,7 @@
 use crate::nodes::{
-    blur::Blur, color_change::ColorChange, concat::Concat, crop::Crop, fps_change::FpsChange, load::Load, output::Output, pancake::Pancake, saturation_change::SaturationChange, split::Split, transform::Transform, transition::Transition, trim::Trim,
+    blur::Blur, color_change::ColorChange, concat::Concat, crop::Crop, fps_change::FpsChange,
+    load::Load, output::Output, pancake::Pancake, saturation_change::SaturationChange,
+    split::Split, transform::Transform, transition::Transition, trim::Trim,
 };
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 use ffmpeg_next::Rational;
@@ -19,9 +21,13 @@ pub struct Recycler(Vec<Arc<[u8]>>);
 
 impl Recycler {
     pub fn make(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> Arc<[u8]> {
-        let free = self.0.iter().position(|p| p.len() == len && Arc::strong_count(p) == 1);
+        let free = self
+            .0
+            .iter()
+            .position(|p| p.len() == len && Arc::strong_count(p) == 1);
         let i = free.unwrap_or_else(|| {
-            self.0.push(unsafe { Arc::new_zeroed_slice(len).assume_init() });
+            self.0
+                .push(unsafe { Arc::new_zeroed_slice(len).assume_init() });
             self.0.len() - 1
         });
         fill(Arc::get_mut(&mut self.0[i]).unwrap());
@@ -93,12 +99,7 @@ impl PinnedPool {
         if let Some(i) = self.free.iter().position(|b| b.len() == len) {
             return self.free.swap_remove(i);
         }
-        return unsafe {
-            self.stream
-                .context()
-                .alloc_pinned_with_flags::<u8>(len, 0)
-        }
-        .unwrap();
+        return unsafe { self.stream.context().alloc_pinned_with_flags::<u8>(len, 0) }.unwrap();
     }
 
     pub fn upload(&mut self, plane: &[u8]) -> CudaSlice<u8> {
@@ -180,15 +181,21 @@ impl PinnedPool {
     }
 }
 #[derive(Clone, Debug)]
-///total time (ms), number of frames
-pub struct Timings(pub u32, pub u32);
+///total time (µs), number of frames
+pub struct Timings(pub u64, pub u32);
 pub trait BlankNode {
     fn next_frame(&mut self) -> Option<Frame>;
     fn reset(&mut self);
     fn node_hash(&mut self);
     fn get_hash(&self) -> HashOutput;
     fn fps(&mut self) -> Rational;
+    /// Frames this node will produce, worked out from file durations and fps without decoding.
+    fn frame_count(&mut self) -> u64;
     fn time(&self) -> Timings;
+    /// Estimated us per frame for frames of `megapixel_count` MP; weights come from `--tune`.
+    fn cost(&self, megapixel_count: f32) -> f32;
+    /// Estimated one-off us per node (opening files, starting decoders, filling pipelines).
+    fn fixed_cost(&self) -> f32;
 }
 pub enum Node {
     Load(Load),
@@ -292,6 +299,23 @@ impl BlankNode for Node {
             Self::Transition(t) => t.fps(),
         };
     }
+    fn frame_count(&mut self) -> u64 {
+        return match self {
+            Self::Load(l) => l.frame_count(),
+            Self::Output(o) => o.frame_count(),
+            Self::Concat(c) => c.frame_count(),
+            Self::ColorChange(d) => d.frame_count(),
+            Self::Trim(t) => t.frame_count(),
+            Self::Transform(t) => t.frame_count(),
+            Self::Crop(c) => c.frame_count(),
+            Self::Pancake(p) => p.frame_count(),
+            Self::Blur(b) => b.frame_count(),
+            Self::SaturationChange(s) => s.frame_count(),
+            Self::Split(s) => s.frame_count(),
+            Self::FpsChange(f) => f.frame_count(),
+            Self::Transition(t) => t.frame_count(),
+        };
+    }
     fn time(&self) -> Timings {
         return match self {
             Self::Load(l) => l.time(),
@@ -307,6 +331,40 @@ impl BlankNode for Node {
             Self::Split(s) => s.time(),
             Self::FpsChange(f) => f.time(),
             Self::Transition(t) => t.time(),
+        };
+    }
+    fn cost(&self, megapixel_count: f32) -> f32 {
+        return match self {
+            Self::Load(l) => l.cost(megapixel_count),
+            Self::Output(o) => o.cost(megapixel_count),
+            Self::Concat(c) => c.cost(megapixel_count),
+            Self::ColorChange(d) => d.cost(megapixel_count),
+            Self::Trim(t) => t.cost(megapixel_count),
+            Self::Transform(t) => t.cost(megapixel_count),
+            Self::Crop(c) => c.cost(megapixel_count),
+            Self::Pancake(p) => p.cost(megapixel_count),
+            Self::Blur(b) => b.cost(megapixel_count),
+            Self::SaturationChange(s) => s.cost(megapixel_count),
+            Self::Split(s) => s.cost(megapixel_count),
+            Self::FpsChange(f) => f.cost(megapixel_count),
+            Self::Transition(t) => t.cost(megapixel_count),
+        };
+    }
+    fn fixed_cost(&self) -> f32 {
+        return match self {
+            Self::Load(l) => l.fixed_cost(),
+            Self::Output(o) => o.fixed_cost(),
+            Self::Concat(c) => c.fixed_cost(),
+            Self::ColorChange(d) => d.fixed_cost(),
+            Self::Trim(t) => t.fixed_cost(),
+            Self::Transform(t) => t.fixed_cost(),
+            Self::Crop(c) => c.fixed_cost(),
+            Self::Pancake(p) => p.fixed_cost(),
+            Self::Blur(b) => b.fixed_cost(),
+            Self::SaturationChange(s) => s.fixed_cost(),
+            Self::Split(s) => s.fixed_cost(),
+            Self::FpsChange(f) => f.fixed_cost(),
+            Self::Transition(t) => t.fixed_cost(),
         };
     }
 }
