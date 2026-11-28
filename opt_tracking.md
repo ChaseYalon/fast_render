@@ -6,4 +6,4 @@ Times are Median, Mean
 | 11/13/2026 | Vec to Arc | 24.9793, 31.0226 | 25.5402, 31.6835 | 10 | 1 | e14ab07|
 | 11/15/2026 | Encoding and Decoding on GPU |  13.2398, 14.9545 |  12.0055, 14.3769 | 10 | 1 | 4c13755 | 
 | 11/28/2026 | Cost model and other infrastructure stuff | 15.3988, 17.7095 | 15.5701, 17.7399 | 10 | 1 | 2b7c86c |
-| 11/28/2026 | Move 
+| 11/28/2026 | Optimization: Move trim nodes earlier in linear sequences | 13.9130, 16.0975 | 13.8935, 16.1615 | 10 | 1 | c56ba1b |
