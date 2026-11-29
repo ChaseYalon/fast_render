@@ -28,21 +28,28 @@ impl Hash for TransformConfig {
     }
 }
 impl TransformConfig {
+    /// Where output pixel (x, y) comes from in the source (same math as inverse_map in the kernel).
+    pub fn inverse_map(&self, x: f32, y: f32) -> (f32, f32) {
+        let (sin_t, cos_t) = self.deg_of_rot.to_radians().sin_cos();
+        let x = self.scale_x + (x - self.scale_x) / self.scale_factor;
+        let y = self.scale_y + (y - self.scale_y) / self.scale_factor;
+        let (dx, dy) = (x - self.rot_x, y - self.rot_y);
+        return (
+            self.rot_x + cos_t * dx + sin_t * dy - self.trans_x,
+            self.rot_y - sin_t * dx + cos_t * dy - self.trans_y,
+        );
+    }
+
     /// Fraction of a w x h output that maps inside the source (same math as the kernel),
     /// sampled on a 64x36 grid.
     pub fn coverage(&self, w: f32, h: f32) -> f32 {
-        let (sin_t, cos_t) = self.deg_of_rot.to_radians().sin_cos();
         let (gx, gy) = (64, 36);
         let mut inside = 0;
         for i in 0..gx {
             for j in 0..gy {
                 let x = (i as f32 + 0.5) * w / gx as f32;
                 let y = (j as f32 + 0.5) * h / gy as f32;
-                let x = self.scale_x + (x - self.scale_x) / self.scale_factor;
-                let y = self.scale_y + (y - self.scale_y) / self.scale_factor;
-                let (dx, dy) = (x - self.rot_x, y - self.rot_y);
-                let sx = self.rot_x + cos_t * dx + sin_t * dy - self.trans_x;
-                let sy = self.rot_y - sin_t * dx + cos_t * dy - self.trans_y;
+                let (sx, sy) = self.inverse_map(x, y);
                 if sx >= 0.0 && sy >= 0.0 && sx <= w - 1.0 && sy <= h - 1.0 {
                     inside += 1;
                 }
