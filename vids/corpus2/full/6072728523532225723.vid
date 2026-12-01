@@ -1,0 +1,24 @@
+PROJECT(width=1920, height=1080, fps=30);
+
+l0 = LOAD(file="media/vid5.mp4");
+f1 = FPS_CHANGE(input=l0, new_fps=PROJECT.fps);
+b2 = BLUR(input=f1, sigma=6.51);
+s3 = SPLIT(input=b2, at=4);
+c4 = CROP(input=s3.second, left_x=187, left_y=411, right_x=723, right_y=973);
+cl5 = COLOR_CHANGE(input=c4, strength=-0.21);
+b6 = BLUR(input=cl5, sigma=6.04);
+cl7 = COLOR_CHANGE(input=b6, strength=0.80);
+l8 = LOAD(file="media/vid4.mp4");
+f9 = FPS_CHANGE(input=l8, new_fps=PROJECT.fps);
+b10 = BLUR(input=f9, sigma=4.26);
+b11 = BLUR(input=b10, sigma=5.99);
+s12 = SPLIT(input=b11, at=10);
+c13 = CROP(input=s12.second, left_x=978, left_y=605, right_x=1783, right_y=1028);
+b14 = BLUR(input=c13, sigma=3.27);
+cl15 = COLOR_CHANGE(input=b14, strength=-0.88);
+tn16 = TRANSITION(a=cl7, b=cl15, kind=WIPE_LEFT_TO_RIGHT, seconds=1);
+cl17 = COLOR_CHANGE(input=tn16, strength=0.47);
+sat18 = SATURATION_CHANGE(input=cl17, factor=0.90);
+cl19 = COLOR_CHANGE(input=sat18, strength=0.25);
+
+OUTPUT(file="6072728523532225723.mp4", input=cl19);

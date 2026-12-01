@@ -323,7 +323,7 @@ impl Optimizer {
             println!("[LOG] Optimization loop {i}");
             let mut changed = false;
             for rule in &self.rules {
-                let (new_plan, optimizations) = rule.execute(&plan, (2.0 * 1e6) as u64);
+                let (new_plan, optimizations) = rule.execute(&plan, (0.5 * 1e6) as u64);
                 let old_time = plan.total_cost(temp_megapixels);
                 let new_time = new_plan.total_cost(temp_megapixels);
                 println!(

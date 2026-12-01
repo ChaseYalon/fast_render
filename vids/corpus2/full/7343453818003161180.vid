@@ -1,0 +1,37 @@
+PROJECT(width=1920, height=1080, fps=30);
+
+l0 = LOAD(file="media/vid2.mp4");
+f1 = FPS_CHANGE(input=l0, new_fps=PROJECT.fps);
+s2 = SPLIT(input=f1, at=13);
+l3 = LOAD(file="media/vid4.mp4");
+f4 = FPS_CHANGE(input=l3, new_fps=PROJECT.fps);
+tr5 = TRANSFORM(input=f4, trans_x=337, trans_y=-440, rot_x=36, rot_y=27, deg_of_rot=-100.05, scale_x=30, scale_y=347, scale_factor=0.37);
+tn6 = TRANSITION(a=s2.second, b=tr5, kind=CROSSFADE, seconds=2);
+t7 = TRIM(input=tn6, start=1, end=7);
+c8 = CROP(input=t7, left_x=607, left_y=1059, right_x=1882, right_y=1062);
+b9 = BLUR(input=c8, sigma=7.61);
+b10 = BLUR(input=b9, sigma=1.12);
+tr11 = TRANSFORM(input=b10, trans_x=429, trans_y=234, rot_x=1845, rot_y=224, deg_of_rot=-115.99, scale_x=713, scale_y=882, scale_factor=2.08);
+t12 = TRIM(input=tr11, start=2, end=6);
+s13 = SPLIT(input=t12, at=2);
+l14 = LOAD(file="media/vid1.mp4");
+f15 = FPS_CHANGE(input=l14, new_fps=PROJECT.fps);
+l16 = LOAD(file="media/vid1.mp4");
+f17 = FPS_CHANGE(input=l16, new_fps=PROJECT.fps);
+p18 = PANCAKE(bottom=f15, top=f17);
+b19 = BLUR(input=p18, sigma=2.07);
+sat20 = SATURATION_CHANGE(input=b19, factor=0.59);
+l21 = LOAD(file="media/vid6.mp4");
+f22 = FPS_CHANGE(input=l21, new_fps=PROJECT.fps);
+b23 = BLUR(input=f22, sigma=5.13);
+t24 = TRIM(input=b23, start=4, end=7);
+cl25 = COLOR_CHANGE(input=t24, strength=-0.21);
+p26 = PANCAKE(bottom=sat20, top=cl25);
+cl27 = COLOR_CHANGE(input=p26, strength=0.79);
+cl28 = COLOR_CHANGE(input=cl27, strength=-0.02);
+b29 = BLUR(input=cl28, sigma=6.07);
+c30 = CROP(input=b29, left_x=415, left_y=1075, right_x=634, right_y=1078);
+b31 = BLUR(input=c30, sigma=6.83);
+p32 = PANCAKE(bottom=s13.second, top=b31);
+
+OUTPUT(file="7343453818003161180.mp4", input=p32);

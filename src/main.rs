@@ -26,6 +26,7 @@ pub struct Kernels {
     pub transition: CudaFunction,
     pub nv12_to_422: CudaFunction,
     pub to_nv12: CudaFunction,
+    pub crop: CudaFunction,
 }
 
 impl Kernels {
@@ -55,6 +56,7 @@ impl Kernels {
             transition: Self::load(ctx, include_str!("kernels/transition.cu"), "transition"),
             nv12_to_422: Self::load(ctx, include_str!("kernels/nv12_to_422.cu"), "nv12_to_422"),
             to_nv12: Self::load(ctx, include_str!("kernels/to_nv12.cu"), "to_nv12"),
+            crop: Self::load(ctx, include_str!("kernels/crop.cu"), "crop"),
         };
         println!("[Log] All Cuda modules compiled");
         kernels

@@ -1,0 +1,18 @@
+PROJECT(width=1920, height=1080, fps=30);
+
+l0 = LOAD(file="media/vid3.mp4");
+f1 = FPS_CHANGE(input=l0, new_fps=PROJECT.fps);
+l2 = LOAD(file="media/vid2.mp4");
+f3 = FPS_CHANGE(input=l2, new_fps=PROJECT.fps);
+tn4 = TRANSITION(a=f1, b=f3, kind=DIP_TO_BLACK, seconds=15);
+tr5 = TRANSFORM(input=tn4, trans_x=-302, trans_y=-270, rot_x=17, rot_y=273, deg_of_rot=-127.12, scale_x=426, scale_y=218, scale_factor=0.34);
+t6 = TRIM(input=tr5, start=15, end=19);
+s7 = SPLIT(input=t6, at=1);
+cl8 = COLOR_CHANGE(input=s7.second, strength=-0.55);
+tr9 = TRANSFORM(input=cl8, trans_x=-184, trans_y=483, rot_x=1810, rot_y=257, deg_of_rot=26.42, scale_x=1556, scale_y=93, scale_factor=1.06);
+s10 = SPLIT(input=tr9, at=1);
+sat11 = SATURATION_CHANGE(input=s10.first, factor=2.42);
+sat12 = SATURATION_CHANGE(input=sat11, factor=0.81);
+b13 = BLUR(input=sat12, sigma=0.67);
+
+OUTPUT(file="7547660188587510060.mp4", input=b13);

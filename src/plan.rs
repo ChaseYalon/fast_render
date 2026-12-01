@@ -207,6 +207,8 @@ impl Plan {
                 *left_y,
                 *right_x,
                 *right_y,
+                kernels.crop.clone(),
+                stream(),
             )),
             Plan::Pancake { bottom, top } => Node::Pancake(Pancake::new(
                 graph(bottom),
