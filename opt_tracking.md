@@ -12,4 +12,4 @@ Times are Median, Mean
 | 11/28/2026 | Optimization: Move trim nodes earlier in linear sequences | 36.2028, 67.4241 | 36.6893, 67.0588 | 10 | 2 | c56ba1b |
 | 11/28/2026 | Optimization: Combine adjacent nodes (will help on large sizes) | 36.3326, 66.2557 | 37.8080, 66.7278 | 10 | 2 | fc50057 |
 | 11/30/2026 | Crop runs on GPU | 37.0186, 68.7952 | 36.7338, 68.8175 | 10 | 2 | 1273f87 |
-| 12/2/2026 | Fuse adjacent nodes to avoid PCIe transfers | 25.3978, 23.6830 | 24.7598, 23.1136| 10
+| 12/2/2026 | Fuse adjacent nodes to avoid PCIe transfers | 25.3978, 23.6830 | 24.7598, 23.1136| 10 | 2 | fece5ed |
