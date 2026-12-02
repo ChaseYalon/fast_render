@@ -14,5 +14,5 @@ pub mod transition;
 pub mod trim;
 
 pub(crate) use crate::nodes::node::{
-    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, Recycler,
+    BlankNode, CpuFrame, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, Recycler,
 };

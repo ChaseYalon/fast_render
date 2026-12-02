@@ -1,7 +1,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
+use cudarc::driver::CudaStream;
+
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, PinnedPool, Processor, node::Timings};
 
 pub struct Trim {
     pub(crate) input: Box<Node>,
@@ -9,12 +12,20 @@ pub struct Trim {
     pub(crate) end_time: usize,   //seconds
     hash: HashOutput,
     frame_at: usize,
+    pool: PinnedPool,
+    output_on: Processor,
     time: Timings,
 }
 
 impl Trim {
     /// Keeps the frames from `start_time` (inclusive) to `end_time` (exclusive), in seconds.
-    pub fn new(input: Node, start_time: usize, end_time: usize) -> Trim {
+    pub fn new(
+        input: Node,
+        start_time: usize,
+        end_time: usize,
+        stream: Arc<CudaStream>,
+        output_on: Processor,
+    ) -> Trim {
         assert!(start_time < end_time, "trim start must be before end");
         return Trim {
             input: Box::new(input),
@@ -22,6 +33,8 @@ impl Trim {
             end_time,
             hash: 0,
             frame_at: 0,
+            pool: PinnedPool::new(stream),
+            output_on,
             time: Timings(0, 0),
         };
     }
@@ -77,7 +90,7 @@ impl BlankNode for Trim {
         input_us += t1.elapsed().as_micros() as u64;
         self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
         self.time.1 += f.is_some() as u32;
-        return f;
+        return f.map(|f| self.pool.to(f, self.output_on));
     }
     fn time(&self) -> Timings {
         return self.time.clone();

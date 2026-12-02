@@ -1,21 +1,28 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
+use cudarc::driver::CudaStream;
+
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, PinnedPool, Processor, node::Timings};
 use ffmpeg_next::Rational;
 
 pub struct Concat {
     pub(crate) input_nodes: Vec<Node>,
     hash: HashOutput,
     current: usize,
+    pool: PinnedPool,
+    output_on: Processor,
     time: Timings,
 }
 impl Concat {
-    pub fn new(inputs: Vec<Node>) -> Concat {
+    pub fn new(inputs: Vec<Node>, stream: Arc<CudaStream>, output_on: Processor) -> Concat {
         return Concat {
             input_nodes: inputs,
             hash: 0,
             current: 0,
+            pool: PinnedPool::new(stream),
+            output_on,
             time: Timings(0, 0),
         };
     }
@@ -52,7 +59,7 @@ impl BlankNode for Concat {
         }
         self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
         self.time.1 += out.is_some() as u32;
-        return out;
+        return out.map(|f| self.pool.to(f, self.output_on));
     }
     fn time(&self) -> Timings {
         return self.time.clone();

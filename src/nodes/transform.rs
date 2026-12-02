@@ -2,7 +2,9 @@ use std::{hash::DefaultHasher, sync::Arc, time::Instant};
 
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
+use crate::nodes::{
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, node::Timings,
+};
 use std::hash::{Hash, Hasher};
 #[derive(Clone, Copy)]
 pub struct TransformConfig {
@@ -64,13 +66,9 @@ pub struct Transform {
     cuda_stream: Arc<CudaStream>,
     hash: HashOutput,
     pub(crate) config: TransformConfig,
-    // the pipeline: `ready` is handed out next, `on_gpu` is the frame after it
-    ready: Option<Frame>,
-    on_gpu: Option<GpuFrame>,
-    primed: bool,
     pool: PinnedPool,
+    output_on: Processor,
     time: Timings,
-    input_us: u64,
 }
 
 impl Transform {
@@ -79,6 +77,7 @@ impl Transform {
         config: TransformConfig,
         cuda_fn: CudaFunction,
         cuda_stream: Arc<CudaStream>,
+        output_on: Processor,
     ) -> Transform {
         assert!(config.scale_factor != 0.0, "scale_factor can't be 0");
         return Transform {
@@ -88,11 +87,8 @@ impl Transform {
             cuda_stream,
             hash: 0,
             config,
-            ready: None,
-            on_gpu: None,
-            primed: false,
+            output_on,
             time: Timings(0, 0),
-            input_us: 0,
         };
     }
 }
@@ -100,9 +96,6 @@ impl Transform {
 impl BlankNode for Transform {
     fn reset(&mut self) {
         self.input.reset();
-        self.ready = None;
-        self.on_gpu = None;
-        self.primed = false;
     }
     fn get_hash(&self) -> HashOutput {
         return self.hash;
@@ -122,99 +115,68 @@ impl BlankNode for Transform {
         return self.input.frame_count();
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let f = self.input.next_frame()?;
         let t0 = Instant::now();
-        self.input_us = 0;
-        if !self.primed {
-            // the first call has nothing waiting, so it pays for a full frame
-            self.ready = self.launch().map(|g| self.pool.finish(g));
-            self.on_gpu = self.launch();
-            self.primed = true;
-        }
-        let out = self.ready.take(); // 1. hand out the frame that is already here
-        if out.is_some() {
-            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
-            self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-            self.time.1 += 1;
-        }
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
-        return out;
+        let f = self.pool.to_gpu(f);
+        let s = &self.cuda_stream;
+
+        let in_a = f.a.as_deref().unwrap_or(&f.y);
+        let has_alpha = f.a.is_some() as i32;
+
+        let mut out_y = s.alloc_zeros::<u8>(f.y.len()).unwrap();
+        let mut out_u = s.alloc_zeros::<u8>(f.u.len()).unwrap();
+        let mut out_v = s.alloc_zeros::<u8>(f.v.len()).unwrap();
+        let mut out_a = s.alloc_zeros::<u8>(f.y.len()).unwrap();
+
+        let width = f.width as i32;
+        let height = f.height as i32;
+        let c = &self.config;
+
+        let mut builder = s.launch_builder(&self.cuda_fn);
+        builder
+            .arg(&*f.y)
+            .arg(&*f.u)
+            .arg(&*f.v)
+            .arg(in_a)
+            .arg(&mut out_y)
+            .arg(&mut out_u)
+            .arg(&mut out_v)
+            .arg(&mut out_a)
+            .arg(&width)
+            .arg(&height)
+            .arg(&has_alpha)
+            .arg(&c.trans_x)
+            .arg(&c.trans_y)
+            .arg(&c.rot_x)
+            .arg(&c.rot_y)
+            .arg(&c.deg_of_rot)
+            .arg(&c.scale_x)
+            .arg(&c.scale_y)
+            .arg(&c.scale_factor);
+
+        let cfg = LaunchConfig {
+            grid_dim: ((f.width / 2 + 15) / 16, (f.height + 15) / 16, 1),
+            block_dim: (16, 16, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { builder.launch(cfg) }.unwrap();
+
+        let out = GpuFrame {
+            width: f.width,
+            height: f.height,
+            y: Arc::new(out_y),
+            u: Arc::new(out_u),
+            v: Arc::new(out_v),
+            a: Some(Arc::new(out_a)),
+        };
+        self.time.0 += t0.elapsed().as_micros() as u64;
+        self.time.1 += 1;
+        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
     }
     fn time(&self) -> Timings {
         return self.time.clone();
     }
     fn previous_nodes(&self) -> Vec<&Node> {
         return vec![&*self.input];
-    }
-}
-
-impl Transform {
-    /// Pulls the next input frame and queues its upload, the kernel and the download.
-    /// `None` when the input has ended.
-    fn launch(&mut self) -> Option<GpuFrame> {
-        {
-            let t1 = Instant::now();
-            let f = self.input.next_frame();
-            self.input_us += t1.elapsed().as_micros() as u64;
-            let f = f?;
-            let in_y = self.pool.upload(&f.y);
-            let in_u = self.pool.upload(&f.u);
-            let in_v = self.pool.upload(&f.v);
-
-            // with no alpha plane the kernel never reads in_a, so in_y stands in for it
-            let in_a_buf = f.a.as_ref().map(|a| self.pool.upload(a));
-            let in_a = in_a_buf.as_ref().unwrap_or(&in_y);
-            let has_alpha = f.a.is_some() as i32;
-
-            let mut out_y = self.cuda_stream.alloc_zeros::<u8>(f.y.len()).unwrap();
-            let mut out_u = self.cuda_stream.alloc_zeros::<u8>(f.u.len()).unwrap();
-            let mut out_v = self.cuda_stream.alloc_zeros::<u8>(f.v.len()).unwrap();
-            let mut out_a = self.cuda_stream.alloc_zeros::<u8>(f.y.len()).unwrap();
-
-            let width = f.width as i32;
-            let height = f.height as i32;
-            let c = &self.config;
-
-            let mut builder = self.cuda_stream.launch_builder(&self.cuda_fn);
-            builder
-                .arg(&in_y)
-                .arg(&in_u)
-                .arg(&in_v)
-                .arg(in_a)
-                .arg(&mut out_y)
-                .arg(&mut out_u)
-                .arg(&mut out_v)
-                .arg(&mut out_a)
-                .arg(&width)
-                .arg(&height)
-                .arg(&has_alpha)
-                .arg(&c.trans_x)
-                .arg(&c.trans_y)
-                .arg(&c.rot_x)
-                .arg(&c.rot_y)
-                .arg(&c.deg_of_rot)
-                .arg(&c.scale_x)
-                .arg(&c.scale_y)
-                .arg(&c.scale_factor);
-
-            // one thread per macropixel: width / 2 columns by height rows
-            let cfg = LaunchConfig {
-                grid_dim: ((f.width / 2 + 15) / 16, (f.height + 15) / 16, 1),
-                block_dim: (16, 16, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe { builder.launch(cfg) }.unwrap();
-
-            let y = self.pool.download(&out_y);
-            let u = self.pool.download(&out_u);
-            let v = self.pool.download(&out_v);
-            let a = self.pool.download(&out_a);
-            for buf in [in_y, in_u, in_v, out_y, out_u, out_v, out_a] {
-                self.pool.keep(buf);
-            }
-            if let Some(buf) = in_a_buf {
-                self.pool.keep(buf);
-            }
-            return Some(self.pool.seal(f.width, f.height, y, u, v, Some(a)));
-        }
     }
 }

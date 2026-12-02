@@ -1,7 +1,10 @@
-use crate::nodes::{BlankNode, Frame, HashOutput, Node, Recycler, node::Timings};
+use crate::nodes::{
+    BlankNode, CpuFrame, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, Recycler,
+    node::Timings,
+};
 use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
-    PushKernelArg, sys,
+    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
+    LaunchConfig, PushKernelArg, sys,
 };
 use ffmpeg::codec::Id;
 use ffmpeg::{
@@ -50,6 +53,7 @@ struct GpuDownload {
     decoded: CudaEvent,
     u: CudaSlice<u8>,
     v: CudaSlice<u8>,
+    held: Option<(CudaEvent, Video)>,
 }
 
 struct Decoding {
@@ -69,6 +73,8 @@ pub struct Load {
     state: Option<Decoding>,
     planes: Recycler,
     cuda_fn: CudaFunction,
+    pool: PinnedPool,
+    output_on: Processor,
     stream: Arc<CudaStream>,
     gpu: Option<GpuDownload>,
     // host buffers page-locked with cuMemHostRegister, so downloads into them are real DMA
@@ -255,6 +261,68 @@ fn gpu_planes(
     return (y, u, v);
 }
 
+fn gpu_frame(
+    cuda_fn: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    g: &mut GpuDownload,
+    f: &Video,
+    w: u32,
+    h: u32,
+) -> GpuFrame {
+    let (wu, hu) = (w as usize, h as usize);
+    let cw = (wu + 1) / 2;
+    let raw = unsafe { &*f.as_ptr() };
+    let (y_ptr, y_pitch) = (raw.data[0] as sys::CUdeviceptr, raw.linesize[0] as usize);
+    let (uv_ptr, uv_pitch) = (raw.data[1] as sys::CUdeviceptr, raw.linesize[1]);
+
+    g.decoded.record(&g.decoder_stream).unwrap();
+    stream.wait(&g.decoded).unwrap();
+
+    let mut u = unsafe { stream.alloc::<u8>(cw * hu) }.unwrap();
+    let mut v = unsafe { stream.alloc::<u8>(cw * hu) }.unwrap();
+    let (cw_i, h_i) = (cw as i32, h as i32);
+    let mut b = stream.launch_builder(cuda_fn);
+    b.arg(&uv_ptr)
+        .arg(&uv_pitch)
+        .arg(&cw_i)
+        .arg(&h_i)
+        .arg(&mut u)
+        .arg(&mut v);
+    unsafe { b.launch(LaunchConfig::for_num_elems((cw * hu) as u32)) }.unwrap();
+
+    let mut y = unsafe { stream.alloc::<u8>(wu * hu) }.unwrap();
+    {
+        let (y_dst, _sync) = y.device_ptr_mut(stream);
+        let copy = sys::CUDA_MEMCPY2D {
+            srcXInBytes: 0,
+            srcY: 0,
+            srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+            srcHost: ptr::null(),
+            srcDevice: y_ptr,
+            srcArray: ptr::null_mut(),
+            srcPitch: y_pitch,
+            dstXInBytes: 0,
+            dstY: 0,
+            dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+            dstHost: ptr::null_mut(),
+            dstDevice: y_dst,
+            dstArray: ptr::null_mut(),
+            dstPitch: wu,
+            WidthInBytes: wu,
+            Height: hu,
+        };
+        check(unsafe { sys::cuMemcpy2DAsync_v2(&copy, stream.cu_stream()) });
+    }
+    return GpuFrame {
+        width: w,
+        height: h,
+        y: Arc::new(y),
+        u: Arc::new(u),
+        v: Arc::new(v),
+        a: None,
+    };
+}
+
 /// Index and frame rate of the best video stream in `ictx`.
 fn video_stream(ictx: &ffmpeg::format::context::Input, path: &str) -> (usize, Rational) {
     let stream = ictx.streams().best(Type::Video).expect("no video stream");
@@ -333,13 +401,20 @@ impl Load {
             eof: false,
         };
     }
-    pub fn new(path: &str, cuda_fn: CudaFunction, stream: Arc<CudaStream>) -> Load {
+    pub fn new(
+        path: &str,
+        cuda_fn: CudaFunction,
+        stream: Arc<CudaStream>,
+        output_on: Processor,
+    ) -> Load {
         return Load {
             file_path: path.to_string(),
             hash: 0,
             state: None,
             planes: Recycler::default(),
             cuda_fn,
+            pool: PinnedPool::new(stream.clone()),
+            output_on,
             stream,
             gpu: None,
             registered: vec![],
@@ -368,19 +443,34 @@ impl Load {
         let mut packet = Packet::empty();
         loop {
             if s.decoder.receive_frame(&mut decoded).is_ok() {
-                let (y, u, v) = if decoded.format() != Pixel::CUDA {
-                    cpu_planes(&mut self.planes, &mut s.scaler, &decoded, s.w, s.h)
-                } else if sw_format(&decoded) == ffi::AVPixelFormat::AV_PIX_FMT_NV12 {
-                    let stream = &self.stream;
-                    let g = self.gpu.get_or_insert_with(|| {
+                let stream = &self.stream;
+                let nv12_on_gpu = decoded.format() == Pixel::CUDA
+                    && sw_format(&decoded) == ffi::AVPixelFormat::AV_PIX_FMT_NV12;
+                if nv12_on_gpu {
+                    self.gpu.get_or_insert_with(|| {
                         let ctx = stream.context();
                         GpuDownload {
                             decoder_stream: ctx.default_stream(),
                             decoded: ctx.new_event(None).unwrap(),
                             u: unsafe { stream.alloc::<u8>(0) }.unwrap(),
                             v: unsafe { stream.alloc::<u8>(0) }.unwrap(),
+                            held: None,
                         }
                     });
+                }
+                if nv12_on_gpu && self.output_on == Processor::Gpu {
+                    let g = self.gpu.as_mut().unwrap();
+                    let frame = gpu_frame(&self.cuda_fn, stream, g, &decoded, s.w, s.h);
+                    let done = stream.record_event(None).unwrap();
+                    if let Some((prev, _prev_frame)) = g.held.replace((done, decoded)) {
+                        prev.synchronize().unwrap();
+                    }
+                    return Some(Frame::Gpu(frame));
+                }
+                let (y, u, v) = if decoded.format() != Pixel::CUDA {
+                    cpu_planes(&mut self.planes, &mut s.scaler, &decoded, s.w, s.h)
+                } else if nv12_on_gpu {
+                    let g = self.gpu.as_mut().unwrap();
                     gpu_planes(
                         &mut self.planes,
                         &self.cuda_fn,
@@ -400,14 +490,14 @@ impl Load {
                     assert!(ret >= 0, "could not download a decoded frame");
                     cpu_planes(&mut self.planes, &mut s.scaler, &sw, s.w, s.h)
                 };
-                return Some(Frame {
+                return Some(Frame::Cpu(CpuFrame {
                     width: s.w,
                     height: s.h,
                     y,
                     u,
                     v,
                     a: None,
-                });
+                }));
             }
             if s.eof {
                 return None;
@@ -441,7 +531,7 @@ impl BlankNode for Load {
     }
     fn next_frame(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        let f = self.decode();
+        let f = self.decode().map(|f| self.pool.to(f, self.output_on));
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += f.is_some() as u32;
         return f;
@@ -453,6 +543,9 @@ impl BlankNode for Load {
         return vec![];
     }
     fn reset(&mut self) {
+        if let Some((done, _held)) = self.gpu.as_mut().and_then(|g| g.held.take()) {
+            done.synchronize().unwrap();
+        }
         self.state = None;
     }
     fn node_hash(&mut self) {

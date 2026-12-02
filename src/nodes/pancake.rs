@@ -4,9 +4,11 @@ use std::{
     time::Instant,
 };
 
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::nodes::{BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, node::Timings};
+use crate::nodes::{
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, node::Timings,
+};
 
 pub struct Pancake {
     pub(crate) bottom: Box<Node>,
@@ -14,16 +16,20 @@ pub struct Pancake {
     hash: HashOutput,
     cuda_fn: CudaFunction,
     stream: Arc<CudaStream>,
-    ready: Option<Frame>,
-    on_gpu: Option<GpuFrame>,
-    primed: bool,
+    opaque: Option<CudaSlice<u8>>,
     pool: PinnedPool,
+    output_on: Processor,
     time: Timings,
-    input_us: u64,
 }
 
 impl Pancake {
-    pub fn new(bottom: Node, top: Node, cuda_fn: CudaFunction, stream: Arc<CudaStream>) -> Pancake {
+    pub fn new(
+        bottom: Node,
+        top: Node,
+        cuda_fn: CudaFunction,
+        stream: Arc<CudaStream>,
+        output_on: Processor,
+    ) -> Pancake {
         return Pancake {
             bottom: Box::new(bottom),
             top: Box::new(top),
@@ -31,11 +37,9 @@ impl Pancake {
             cuda_fn,
             pool: PinnedPool::new(stream.clone()),
             stream,
-            ready: None,
-            on_gpu: None,
-            primed: false,
+            opaque: None,
+            output_on,
             time: Timings(0, 0),
-            input_us: 0,
         };
     }
 }
@@ -43,9 +47,6 @@ impl BlankNode for Pancake {
     fn reset(&mut self) {
         self.top.reset();
         self.bottom.reset();
-        self.ready = None;
-        self.on_gpu = None;
-        self.primed = false;
     }
     fn fps(&mut self) -> ffmpeg_next::Rational {
         let fps = self.bottom.fps();
@@ -68,42 +69,16 @@ impl BlankNode for Pancake {
         self.hash = h.finish();
     }
     fn next_frame(&mut self) -> Option<Frame> {
-        let t0 = Instant::now();
-        self.input_us = 0;
-        if !self.primed {
-            self.ready = self.launch().map(|g| self.pool.finish(g));
-            self.on_gpu = self.launch();
-            self.primed = true;
-        }
-        let out = self.ready.take(); // 1. hand out the frame that is already here
-        if out.is_some() {
-            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
-            self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-        }
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
-        return out;
-    }
-    fn time(&self) -> Timings {
-        return self.time.clone();
-    }
-    fn previous_nodes(&self) -> Vec<&Node> {
-        return vec![&*self.bottom, &*self.top];
-    }
-}
-
-impl Pancake {
-    fn launch(&mut self) -> Option<GpuFrame> {
-        // when one input runs out, the other plays on by itself
-        let t1 = Instant::now();
-        let inputs = (self.bottom.next_frame(), self.top.next_frame());
-        self.input_us += t1.elapsed().as_micros() as u64;
-        let (bot, top) = match inputs {
+        let (bot, top) = match (self.bottom.next_frame(), self.top.next_frame()) {
             (Some(b), Some(t)) => (b, t),
-            (Some(only), None) | (None, Some(only)) => return Some(GpuFrame::from_host(only)),
+            (Some(only), None) | (None, Some(only)) => {
+                return Some(self.pool.to(only, self.output_on));
+            }
             (None, None) => return None,
         };
-        // only composited frames cost anything, so they're the frames time() counts
-        self.time.1 += 1;
+        let t0 = Instant::now();
+        let bot = self.pool.to_gpu(bot);
+        let top = self.pool.to_gpu(top);
         assert!(
             bot.width == top.width && bot.height == top.height,
             "pancake inputs must be the same size"
@@ -111,39 +86,30 @@ impl Pancake {
         let len = bot.y.len();
         let s = &self.stream;
 
-        let bot_a = bot
-            .a
-            .unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
-        let top_a = top
-            .a
-            .unwrap_or_else(|| std::iter::repeat_n(255, len).collect());
+        if self.opaque.as_ref().is_none_or(|o| o.len() != len) {
+            self.opaque = Some(s.clone_htod(&vec![255u8; len]).unwrap());
+        }
+        let opaque = self.opaque.as_ref().unwrap();
+        let a_bot = bot.a.as_deref().unwrap_or(opaque);
+        let a_top = top.a.as_deref().unwrap_or(opaque);
 
-        let y_bot = self.pool.upload(&bot.y);
-        let u_bot = self.pool.upload(&bot.u);
-        let v_bot = self.pool.upload(&bot.v);
-        let a_bot = self.pool.upload(&bot_a);
-        let y_top = self.pool.upload(&top.y);
-        let u_top = self.pool.upload(&top.u);
-        let v_top = self.pool.upload(&top.v);
-        let a_top = self.pool.upload(&top_a);
-
-        let mut out_y = s.alloc_zeros::<u8>(len).unwrap();
-        let mut out_u = s.alloc_zeros::<u8>(bot.u.len()).unwrap();
-        let mut out_v = s.alloc_zeros::<u8>(bot.v.len()).unwrap();
-        let mut out_a = s.alloc_zeros::<u8>(len).unwrap();
+        let mut out_y = unsafe { s.alloc::<u8>(len) }.unwrap();
+        let mut out_u = unsafe { s.alloc::<u8>(bot.u.len()) }.unwrap();
+        let mut out_v = unsafe { s.alloc::<u8>(bot.v.len()) }.unwrap();
+        let mut out_a = unsafe { s.alloc::<u8>(len) }.unwrap();
 
         let num_pairs = (len / 2) as i32;
 
         let mut builder = s.launch_builder(&self.cuda_fn);
         builder
-            .arg(&y_bot)
-            .arg(&u_bot)
-            .arg(&v_bot)
-            .arg(&a_bot)
-            .arg(&y_top)
-            .arg(&u_top)
-            .arg(&v_top)
-            .arg(&a_top)
+            .arg(&*bot.y)
+            .arg(&*bot.u)
+            .arg(&*bot.v)
+            .arg(a_bot)
+            .arg(&*top.y)
+            .arg(&*top.u)
+            .arg(&*top.v)
+            .arg(a_top)
             .arg(&mut out_y)
             .arg(&mut out_u)
             .arg(&mut out_v)
@@ -151,15 +117,22 @@ impl Pancake {
             .arg(&num_pairs);
         unsafe { builder.launch(LaunchConfig::for_num_elems(num_pairs as u32)) }.unwrap();
 
-        let y = self.pool.download(&out_y);
-        let u = self.pool.download(&out_u);
-        let v = self.pool.download(&out_v);
-        let a = self.pool.download(&out_a);
-        for buf in [
-            y_bot, u_bot, v_bot, a_bot, y_top, u_top, v_top, a_top, out_y, out_u, out_v, out_a,
-        ] {
-            self.pool.keep(buf);
-        }
-        return Some(self.pool.seal(bot.width, bot.height, y, u, v, Some(a)));
+        let out = GpuFrame {
+            width: bot.width,
+            height: bot.height,
+            y: Arc::new(out_y),
+            u: Arc::new(out_u),
+            v: Arc::new(out_v),
+            a: Some(Arc::new(out_a)),
+        };
+        self.time.0 += t0.elapsed().as_micros() as u64;
+        self.time.1 += 1;
+        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
+    }
+    fn time(&self) -> Timings {
+        return self.time.clone();
+    }
+    fn previous_nodes(&self) -> Vec<&Node> {
+        return vec![&*self.bottom, &*self.top];
     }
 }

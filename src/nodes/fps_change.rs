@@ -1,7 +1,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
+use cudarc::driver::CudaStream;
+
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, PinnedPool, Processor, node::Timings};
 use ffmpeg_next::Rational;
 
 /// Changes the frame rate by repeating or dropping frames. The clip keeps its duration.
@@ -15,11 +18,18 @@ pub struct FpsChange {
     in_read: u64,
     // the most recently read input frame
     current: Option<Frame>,
+    pool: PinnedPool,
+    output_on: Processor,
     time: Timings,
 }
 
 impl FpsChange {
-    pub fn new(input: Node, target: Rational) -> FpsChange {
+    pub fn new(
+        input: Node,
+        target: Rational,
+        stream: Arc<CudaStream>,
+        output_on: Processor,
+    ) -> FpsChange {
         assert!(
             target.numerator() > 0 && target.denominator() > 0,
             "target fps must be positive"
@@ -31,6 +41,8 @@ impl FpsChange {
             out_index: 0,
             in_read: 0,
             current: None,
+            pool: PinnedPool::new(stream),
+            output_on,
             time: Timings(0, 0),
         };
     }
@@ -79,7 +91,7 @@ impl BlankNode for FpsChange {
             let t1 = Instant::now();
             let f = self.input.next_frame();
             input_us += t1.elapsed().as_micros() as u64;
-            self.current = Some(f?);
+            self.current = Some(self.pool.to(f?, self.output_on));
             self.in_read += 1;
         }
         self.out_index += 1;

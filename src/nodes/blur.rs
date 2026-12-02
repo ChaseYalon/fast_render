@@ -7,7 +7,7 @@ use std::{
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
 use crate::nodes::{
-    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, node::Timings,
 };
 
 /// Gaussian blur of the whole frame.
@@ -21,14 +21,10 @@ pub struct Blur {
     luma_radius: i32,
     chroma_weights: CudaSlice<f32>,
     chroma_radius: i32,
-    ready: Option<Frame>,
-    on_gpu: Option<GpuFrame>,
-    primed: bool,
     pool: PinnedPool,
-    scratch: [Option<(CudaSlice<u8>, CudaSlice<u8>)>; 4],
+    output_on: Processor,
+    scratch: [Option<CudaSlice<u8>>; 4],
     time: Timings,
-    // time spent pulling input frames during the current next_frame, us
-    input_us: u64,
 }
 
 fn gaussian(sigma: f32) -> (Vec<f32>, i32) {
@@ -44,7 +40,13 @@ fn gaussian(sigma: f32) -> (Vec<f32>, i32) {
 }
 
 impl Blur {
-    pub fn new(input: Node, sigma: f32, cuda_fn: CudaFunction, stream: Arc<CudaStream>) -> Blur {
+    pub fn new(
+        input: Node,
+        sigma: f32,
+        cuda_fn: CudaFunction,
+        stream: Arc<CudaStream>,
+        output_on: Processor,
+    ) -> Blur {
         assert!(sigma > 0.0, "sigma must be positive");
         let (luma, luma_radius) = gaussian(sigma);
         // chroma is half as wide, so the horizontal blur uses half the sigma
@@ -62,41 +64,40 @@ impl Blur {
             luma_radius,
             chroma_weights,
             chroma_radius,
-            ready: None,
-            on_gpu: None,
-            primed: false,
+            output_on,
             scratch: [None, None, None, None],
             time: Timings(0, 0),
-            input_us: 0,
         };
     }
 
-    fn run_plane(&mut self, slot: usize, plane: &[u8], w: i32, h: i32, chroma: bool) -> Plane {
+    fn run_plane(
+        &mut self,
+        slot: usize,
+        plane: &CudaSlice<u8>,
+        w: i32,
+        h: i32,
+        chroma: bool,
+    ) -> Arc<CudaSlice<u8>> {
         let s = &self.stream;
         let len = plane.len();
-        if self.scratch[slot]
-            .as_ref()
-            .is_none_or(|(t, _)| t.len() != len)
-        {
-            // the kernel writes every byte, so the buffers don't need zeroing
-            let alloc = || unsafe { s.alloc::<u8>(len) }.unwrap();
-            self.scratch[slot] = Some((alloc(), alloc()));
+        if self.scratch[slot].as_ref().is_none_or(|t| t.len() != len) {
+            self.scratch[slot] = Some(unsafe { s.alloc::<u8>(len) }.unwrap());
         }
-        let (temp, out) = self.scratch[slot].as_mut().unwrap();
+        let temp = self.scratch[slot].as_mut().unwrap();
+        let mut out = unsafe { s.alloc::<u8>(len) }.unwrap();
         let (h_weights, h_radius) = if chroma {
             (&self.chroma_weights, self.chroma_radius)
         } else {
             (&self.luma_weights, self.luma_radius)
         };
         let (v_weights, v_radius) = (&self.luma_weights, self.luma_radius);
-        let input = self.pool.upload(plane);
         let cfg = LaunchConfig::for_num_elems(len as u32);
         let horizontal = 1i32;
         let vertical = 0i32;
 
         let mut builder = s.launch_builder(&self.cuda_fn);
         builder
-            .arg(&input)
+            .arg(plane)
             .arg(&mut *temp)
             .arg(h_weights)
             .arg(&w)
@@ -108,7 +109,7 @@ impl Blur {
         let mut builder = s.launch_builder(&self.cuda_fn);
         builder
             .arg(&*temp)
-            .arg(&mut *out)
+            .arg(&mut out)
             .arg(v_weights)
             .arg(&w)
             .arg(&h)
@@ -116,33 +117,13 @@ impl Blur {
             .arg(&vertical);
         unsafe { builder.launch(cfg) }.unwrap();
 
-        let result = self.pool.download(out);
-        self.pool.keep(input);
-        return result;
-    }
-
-    fn launch(&mut self) -> Option<GpuFrame> {
-        let t1 = Instant::now();
-        let f = self.input.next_frame();
-        self.input_us += t1.elapsed().as_micros() as u64;
-        let f = f?;
-        let w = f.width as i32;
-        let h = f.height as i32;
-
-        let y = self.run_plane(0, &f.y, w, h, false);
-        let u = self.run_plane(1, &f.u, w / 2, h, true);
-        let v = self.run_plane(2, &f.v, w / 2, h, true);
-        let a = f.a.as_ref().map(|a| self.run_plane(3, a, w, h, false));
-        return Some(self.pool.seal(f.width, f.height, y, u, v, a));
+        return Arc::new(out);
     }
 }
 
 impl BlankNode for Blur {
     fn reset(&mut self) {
         self.input.reset();
-        self.ready = None;
-        self.on_gpu = None;
-        self.primed = false;
     }
     fn fps(&mut self) -> ffmpeg_next::Rational {
         return self.input.fps();
@@ -162,21 +143,22 @@ impl BlankNode for Blur {
         self.hash = h.finish();
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let f = self.input.next_frame()?;
         let t0 = Instant::now();
-        self.input_us = 0;
-        if !self.primed {
-            self.ready = self.launch().map(|g| self.pool.finish(g));
-            self.on_gpu = self.launch();
-            self.primed = true;
-        }
-        let out = self.ready.take();
-        if out.is_some() {
-            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g));
-            self.on_gpu = self.launch();
-            self.time.1 += 1;
-        }
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
-        return out;
+        let f = self.pool.to_gpu(f);
+        let w = f.width as i32;
+        let h = f.height as i32;
+        let out = GpuFrame {
+            width: f.width,
+            height: f.height,
+            y: self.run_plane(0, &f.y, w, h, false),
+            u: self.run_plane(1, &f.u, w / 2, h, true),
+            v: self.run_plane(2, &f.v, w / 2, h, true),
+            a: f.a.as_ref().map(|a| self.run_plane(3, a, w, h, false)),
+        };
+        self.time.0 += t0.elapsed().as_micros() as u64;
+        self.time.1 += 1;
+        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
     }
     fn time(&self) -> Timings {
         return self.time.clone();

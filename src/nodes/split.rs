@@ -4,8 +4,10 @@ use std::{
     rc::Rc,
 };
 
-use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings, trim::Trim};
+use crate::nodes::{BlankNode, Frame, HashOutput, Node, Processor, node::Timings, trim::Trim};
+use cudarc::driver::CudaStream;
 use ffmpeg_next::Rational;
+use std::sync::Arc;
 
 // trim end for "rest of the clip", small enough that end * fps can't overflow
 pub(crate) const END_OF_CLIP: usize = u32::MAX as usize;
@@ -22,11 +24,18 @@ pub struct Split {
     at_seconds: usize,
     pub(crate) side: Side,
     pub(crate) trim: Option<Trim>,
+    stream: Arc<CudaStream>,
+    output_on: Processor,
     hash: HashOutput,
 }
 
 impl Split {
-    pub fn new(input: Node, at_seconds: f64) -> (Node, Node) {
+    pub fn new(
+        input: Node,
+        at_seconds: f64,
+        stream: Arc<CudaStream>,
+        output_on: Processor,
+    ) -> (Node, Node) {
         assert!(at_seconds >= 0.0, "split time can't be negative");
         let input = Rc::new(RefCell::new(Some(input)));
         let half = |side| Split {
@@ -34,6 +43,8 @@ impl Split {
             at_seconds: at_seconds as usize,
             side,
             trim: None,
+            stream: stream.clone(),
+            output_on,
             hash: 0,
         };
         return (
@@ -51,8 +62,20 @@ impl Split {
                 .expect("the other half of this split already took the input");
             self.trim = Some(match self.side {
                 // trim can't be empty, next_frame handles a cut at 0
-                Side::First => Trim::new(input, 0, self.at_seconds.max(1)),
-                Side::Second => Trim::new(input, self.at_seconds, END_OF_CLIP),
+                Side::First => Trim::new(
+                    input,
+                    0,
+                    self.at_seconds.max(1),
+                    self.stream.clone(),
+                    self.output_on,
+                ),
+                Side::Second => Trim::new(
+                    input,
+                    self.at_seconds,
+                    END_OF_CLIP,
+                    self.stream.clone(),
+                    self.output_on,
+                ),
             });
         }
         return self.trim.as_mut().unwrap();

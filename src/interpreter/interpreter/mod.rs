@@ -5,6 +5,7 @@ use ffmpeg_next::Rational;
 use crate::{
     interpreter::parser::{AST, Expr, Operation},
     nodes::{
+        Processor,
         split::Side,
         transform::TransformConfig,
         transition::{TransitionKind, WipeDirection},
@@ -97,6 +98,8 @@ impl Interpreter {
                     input: self.run_expr(p["input"].clone(), project),
                     at: self.run_value(p["at"].clone(), project) as f64,
                     side,
+                    expect_on: Processor::Cpu,
+                    output_on: Processor::Cpu,
                 })
             }
             Expr::Node(name, p) => {
@@ -113,9 +116,13 @@ impl Interpreter {
                         input: node("input"),
                         start: num("start") as usize,
                         end: num("end") as usize,
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "CONCAT" => Plan::Concat {
                         inputs: (1..=p.len()).map(|i| node(&format!("input{i}"))).collect(),
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "CROP" => Plan::Crop {
                         input: node("input"),
@@ -123,26 +130,39 @@ impl Interpreter {
                         left_y: num("left_y") as usize,
                         right_x: num("right_x") as usize,
                         right_y: num("right_y") as usize,
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "FPS_CHANGE" => Plan::FpsChange {
                         input: node("input"),
                         target: Rational(num("new_fps") as i32, 1),
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "COLOR_CHANGE" => Plan::ColorChange {
                         input: node("input"),
                         strength: num("strength"),
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "BLUR" => Plan::Blur {
                         input: node("input"),
                         sigma: num("sigma"),
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "SATURATION_CHANGE" => Plan::SaturationChange {
                         input: node("input"),
                         factor: num("factor"),
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "PANCAKE" => Plan::Pancake {
                         bottom: node("bottom"),
                         top: node("top"),
+                        expect_bottom_on: Processor::Cpu,
+                        expect_top_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "TRANSFORM" => Plan::Transform {
                         input: node("input"),
@@ -156,6 +176,8 @@ impl Interpreter {
                             scale_y: num("scale_y"),
                             scale_factor: num("scale_factor"),
                         },
+                        expect_on: Processor::Cpu,
+                        output_on: Processor::Cpu,
                     },
                     "TRANSITION" => {
                         let Expr::BuiltIn(kind) = &p["kind"] else {
@@ -177,6 +199,9 @@ impl Interpreter {
                             b: node("b"),
                             kind,
                             seconds: num("seconds") as usize,
+                            expect_a_on: Processor::Cpu,
+                            expect_b_on: Processor::Cpu,
+                            output_on: Processor::Cpu,
                         }
                     }
                     _ => unreachable!(),
@@ -220,6 +245,7 @@ impl Interpreter {
             file,
             input: self.run_expr(input.clone(), project_config),
             config: project_config,
+            expect_on: Processor::Cpu,
         }));
     }
 }

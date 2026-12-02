@@ -8,13 +8,50 @@ use ffmpeg_next::Rational;
 use std::sync::Arc;
 pub type HashOutput = u64;
 #[derive(Clone)]
-pub struct Frame {
+pub struct CpuFrame {
     pub width: u32,
     pub height: u32,
     pub y: Arc<[u8]>,
     pub u: Arc<[u8]>,
     pub v: Arc<[u8]>,
     pub a: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone)]
+pub struct GpuFrame {
+    pub width: u32,
+    pub height: u32,
+    pub y: Arc<CudaSlice<u8>>,
+    pub u: Arc<CudaSlice<u8>>,
+    pub v: Arc<CudaSlice<u8>>,
+    pub a: Option<Arc<CudaSlice<u8>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Processor {
+    Cpu,
+    Gpu,
+}
+
+#[derive(Clone)]
+pub enum Frame {
+    Cpu(CpuFrame),
+    Gpu(GpuFrame),
+}
+
+impl Frame {
+    pub fn width(&self) -> u32 {
+        return match self {
+            Frame::Cpu(c) => c.width,
+            Frame::Gpu(g) => g.width,
+        };
+    }
+    pub fn height(&self) -> u32 {
+        return match self {
+            Frame::Cpu(c) => c.height,
+            Frame::Gpu(g) => g.height,
+        };
+    }
 }
 #[derive(Default)]
 pub struct Recycler(Vec<Arc<[u8]>>);
@@ -35,52 +72,11 @@ impl Recycler {
     }
 }
 
-pub enum Plane {
-    Host(Arc<[u8]>),
-    Pinned(PinnedHostSlice<u8>),
-}
-
-struct WaitOnDrop(CudaEvent);
-
-impl Drop for WaitOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.synchronize();
-    }
-}
-
-pub struct GpuFrame {
-    done: Option<WaitOnDrop>,
-    width: u32,
-    height: u32,
-    y: Plane,
-    u: Plane,
-    v: Plane,
-    a: Option<Plane>,
-    keep: Vec<CudaSlice<u8>>,
-    uploads: Vec<PinnedHostSlice<u8>>,
-}
-
-impl GpuFrame {
-    pub fn from_host(f: Frame) -> GpuFrame {
-        return GpuFrame {
-            done: None,
-            width: f.width,
-            height: f.height,
-            y: Plane::Host(f.y),
-            u: Plane::Host(f.u),
-            v: Plane::Host(f.v),
-            a: f.a.map(Plane::Host),
-            keep: vec![],
-            uploads: vec![],
-        };
-    }
-}
-
 pub struct PinnedPool {
     stream: Arc<CudaStream>,
     free: Vec<PinnedHostSlice<u8>>,
-    keep: Vec<CudaSlice<u8>>,
     uploads: Vec<PinnedHostSlice<u8>>,
+    staged: Vec<(CudaEvent, Vec<PinnedHostSlice<u8>>)>,
     planes: Recycler,
 }
 
@@ -89,9 +85,62 @@ impl PinnedPool {
         return PinnedPool {
             stream,
             free: vec![],
-            keep: vec![],
             uploads: vec![],
+            staged: vec![],
             planes: Recycler::default(),
+        };
+    }
+
+    pub fn to_gpu(&mut self, f: Frame) -> GpuFrame {
+        for (done, bufs) in std::mem::take(&mut self.staged) {
+            if done.is_complete() {
+                self.free.extend(bufs);
+            } else {
+                self.staged.push((done, bufs));
+            }
+        }
+        return match f {
+            Frame::Gpu(g) => g,
+            Frame::Cpu(c) => {
+                let g = GpuFrame {
+                    width: c.width,
+                    height: c.height,
+                    y: Arc::new(self.upload(&c.y)),
+                    u: Arc::new(self.upload(&c.u)),
+                    v: Arc::new(self.upload(&c.v)),
+                    a: c.a.map(|a| Arc::new(self.upload(&a))),
+                };
+                let done = self.stream.record_event(None).unwrap();
+                self.staged.push((done, std::mem::take(&mut self.uploads)));
+                g
+            }
+        };
+    }
+
+    pub fn to(&mut self, f: Frame, device: Processor) -> Frame {
+        return match device {
+            Processor::Cpu => Frame::Cpu(self.to_cpu(f)),
+            Processor::Gpu => Frame::Gpu(self.to_gpu(f)),
+        };
+    }
+
+    pub fn to_cpu(&mut self, f: Frame) -> CpuFrame {
+        let g = match f {
+            Frame::Cpu(c) => return c,
+            Frame::Gpu(g) => g,
+        };
+        let y = self.download(&g.y);
+        let u = self.download(&g.u);
+        let v = self.download(&g.v);
+        let a = g.a.as_ref().map(|a| self.download(a));
+        self.stream.synchronize().unwrap();
+        return CpuFrame {
+            width: g.width,
+            height: g.height,
+            y: self.collect(y),
+            u: self.collect(u),
+            v: self.collect(v),
+            a: a.map(|a| self.collect(a)),
         };
     }
 
@@ -102,7 +151,7 @@ impl PinnedPool {
         return unsafe { self.stream.context().alloc_pinned_with_flags::<u8>(len, 0) }.unwrap();
     }
 
-    pub fn upload(&mut self, plane: &[u8]) -> CudaSlice<u8> {
+    fn upload(&mut self, plane: &[u8]) -> CudaSlice<u8> {
         let mut buf = self.take(plane.len());
         buf.as_mut_slice().unwrap().copy_from_slice(plane);
         let on_gpu = self.stream.clone_htod(&buf).unwrap();
@@ -110,74 +159,17 @@ impl PinnedPool {
         return on_gpu;
     }
 
-    pub fn download(&mut self, src: &CudaSlice<u8>) -> Plane {
+    fn download(&mut self, src: &CudaSlice<u8>) -> PinnedHostSlice<u8> {
         let mut buf = self.take(src.len());
         self.stream.memcpy_dtoh(src, &mut buf).unwrap();
-        return Plane::Pinned(buf);
+        return buf;
     }
 
-    pub fn keep(&mut self, buf: CudaSlice<u8>) {
-        self.keep.push(buf);
-    }
-
-    pub fn seal(
-        &mut self,
-        width: u32,
-        height: u32,
-        y: Plane,
-        u: Plane,
-        v: Plane,
-        a: Option<Plane>,
-    ) -> GpuFrame {
-        let done = self.stream.record_event(None).unwrap();
-        return GpuFrame {
-            done: Some(WaitOnDrop(done)),
-            width,
-            height,
-            y,
-            u,
-            v,
-            a,
-            keep: std::mem::take(&mut self.keep),
-            uploads: std::mem::take(&mut self.uploads),
-        };
-    }
-
-    pub fn finish(&mut self, g: GpuFrame) -> Frame {
-        let GpuFrame {
-            done,
-            width,
-            height,
-            y,
-            u,
-            v,
-            a,
-            keep,
-            uploads,
-        } = g;
-        drop(done);
-        drop(keep);
-        self.free.extend(uploads);
-        return Frame {
-            width,
-            height,
-            y: self.collect(y),
-            u: self.collect(u),
-            v: self.collect(v),
-            a: a.map(|a| self.collect(a)),
-        };
-    }
-
-    fn collect(&mut self, plane: Plane) -> Arc<[u8]> {
-        match plane {
-            Plane::Host(v) => v,
-            Plane::Pinned(buf) => {
-                let src = buf.as_slice().unwrap();
-                let v = self.planes.make(src.len(), |p| p.copy_from_slice(src));
-                self.free.push(buf);
-                v
-            }
-        }
+    fn collect(&mut self, buf: PinnedHostSlice<u8>) -> Arc<[u8]> {
+        let src = buf.as_slice().unwrap();
+        let v = self.planes.make(src.len(), |p| p.copy_from_slice(src));
+        self.free.push(buf);
+        return v;
     }
 }
 #[derive(Clone, Debug)]

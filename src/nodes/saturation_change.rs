@@ -5,10 +5,10 @@ use std::{
 };
 
 use crate::nodes::{
-    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Plane, node::Timings,
+    BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, node::Timings,
 };
 use cudarc::driver::PushKernelArg;
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig};
 use ffmpeg_next::Rational;
 
 /// Scales the color of a clip: 0.0 is grayscale, 1.0 is unchanged, 2.0 doubles the color.
@@ -18,13 +18,9 @@ pub struct SaturationChange {
     cuda_stream: Arc<CudaStream>,
     hash: HashOutput,
     pub(crate) factor: f32,
-    // the pipeline: `ready` is handed out next, `on_gpu` is the frame after it
-    ready: Option<Frame>,
-    on_gpu: Option<GpuFrame>,
-    primed: bool,
     pool: PinnedPool,
+    output_on: Processor,
     time: Timings,
-    input_us: u64,
 }
 
 impl SaturationChange {
@@ -33,6 +29,7 @@ impl SaturationChange {
         factor: f32,
         cuda_fn: CudaFunction,
         cuda_stream: Arc<CudaStream>,
+        output_on: Processor,
     ) -> SaturationChange {
         assert!(factor >= 0.0, "saturation factor can't be negative");
         return SaturationChange {
@@ -42,46 +39,19 @@ impl SaturationChange {
             cuda_stream,
             hash: 0,
             factor,
-            ready: None,
-            on_gpu: None,
-            primed: false,
+            output_on,
             time: Timings(0, 0),
-            input_us: 0,
         };
     }
 
-    /// Queues the upload of one plane, the kernel on it, and the download of the result.
-    /// Returns without waiting for any of it.
-    fn run_plane(&mut self, plane: &[u8]) -> Plane {
-        let cuda_in = self.pool.upload(plane);
-        let mut out = self.cuda_stream.alloc_zeros::<u8>(plane.len()).unwrap();
-        let n = plane.len() as i32;
+    fn run_plane(&self, plane: &CudaSlice<u8>) -> Arc<CudaSlice<u8>> {
+        let n = plane.len();
+        let mut out = unsafe { self.cuda_stream.alloc::<u8>(n) }.unwrap();
+        let n_i = n as i32;
         let mut builder = self.cuda_stream.launch_builder(&self.cuda_fn);
-        builder
-            .arg(&cuda_in)
-            .arg(&self.factor)
-            .arg(&n)
-            .arg(&mut out);
-        let cfg = LaunchConfig::for_num_elems(plane.len() as u32);
-        unsafe { builder.launch(cfg) }.unwrap();
-        let result = self.pool.download(&out);
-        self.pool.keep(cuda_in);
-        self.pool.keep(out);
-        return result;
-    }
-
-    /// Pulls the next input frame and sends it to the GPU. `None` when the input has ended.
-    fn launch(&mut self) -> Option<GpuFrame> {
-        let t1 = Instant::now();
-        let f = self.input.next_frame();
-        self.input_us += t1.elapsed().as_micros() as u64;
-        let f = f?;
-        let u = self.run_plane(&f.u);
-        let v = self.run_plane(&f.v);
-        // saturation only touches the colour planes, so y and alpha never leave the CPU
-        let y = Plane::Host(f.y);
-        let a = f.a.map(Plane::Host);
-        return Some(self.pool.seal(f.width, f.height, y, u, v, a));
+        builder.arg(plane).arg(&self.factor).arg(&n_i).arg(&mut out);
+        unsafe { builder.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
+        return Arc::new(out);
     }
 }
 
@@ -105,27 +75,19 @@ impl BlankNode for SaturationChange {
     }
     fn reset(&mut self) {
         self.input.reset();
-        self.ready = None;
-        self.on_gpu = None;
-        self.primed = false;
     }
     fn next_frame(&mut self) -> Option<Frame> {
+        let f = self.input.next_frame()?;
         let t0 = Instant::now();
-        self.input_us = 0;
-        if !self.primed {
-            // the first call has nothing waiting, so it pays for a full frame
-            self.ready = self.launch().map(|g| self.pool.finish(g));
-            self.on_gpu = self.launch();
-            self.primed = true;
-        }
-        let out = self.ready.take(); // 1. hand out the frame that is already here
-        if out.is_some() {
-            self.ready = self.on_gpu.take().map(|g| self.pool.finish(g)); // 2. collect the next one
-            self.on_gpu = self.launch(); // 3. send the one after that to the GPU
-            self.time.1 += 1;
-        }
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(self.input_us);
-        return out;
+        let f = self.pool.to_gpu(f);
+        let out = GpuFrame {
+            u: self.run_plane(&f.u),
+            v: self.run_plane(&f.v),
+            ..f
+        };
+        self.time.0 += t0.elapsed().as_micros() as u64;
+        self.time.1 += 1;
+        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
     }
     fn time(&self) -> Timings {
         return self.time.clone();

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use cudarc::driver::CudaContext;
 
 use crate::Kernels;
-use crate::nodes::Node;
 use crate::nodes::transform::TransformConfig;
+use crate::nodes::{Node, Processor};
 use crate::plan::Plan;
 
 pub struct Rule {
@@ -57,6 +57,7 @@ impl Optimizer {
                     input: x,
                     start,
                     end,
+                    ..
                 } = plan
                 else {
                     return None;
@@ -75,11 +76,13 @@ impl Optimizer {
                     input: x.inputs()[0].clone(),
                     start: *start,
                     end: *end,
+                    expect_on: x.expects()[0],
+                    output_on: x.expects()[0],
                 });
                 return Some(Arc::new(x.with_inputs(vec![trim])));
             },
         };
-        let condense_adjacent_transforms = Rule{
+        let condense_adjacent_transforms = Rule {
             name: "Condense Adjacent Transforms".to_string(),
             apply: |plan| {
                 // plan is the downstream transform; walk upstream looking for another one
@@ -90,7 +93,11 @@ impl Optimizer {
                 let mut skipped: Vec<Arc<Plan>> = vec![]; // nodes between the two, top first
                 loop {
                     match &*next {
-                        Plan::Transform { input: base, config: c2 } => {
+                        Plan::Transform {
+                            input: base,
+                            config: c2,
+                            ..
+                        } => {
                             let (mx, my) = c1.inverse_map(0.0, 0.0);
                             let (sx, sy) = c2.inverse_map(mx, my);
                             let new_config = TransformConfig {
@@ -109,6 +116,8 @@ impl Optimizer {
                                 input = Arc::new(node.with_inputs(vec![input]));
                             }
                             return Some(Arc::new(Plan::Transform {
+                                expect_on: input.output_on(),
+                                output_on: plan.output_on(),
                                 input,
                                 config: new_config,
                             }));
@@ -143,7 +152,11 @@ impl Optimizer {
                     match &*next {
                         // c -> 128 + (c - 128) * f, so two of them multiply. Only exact when the
                         // upstream one can't clamp (f2 <= 1): one merged pass never clamps in between.
-                        Plan::SaturationChange { input: base, factor: f2 } if *f2 <= 1.0 => {
+                        Plan::SaturationChange {
+                            input: base,
+                            factor: f2,
+                            ..
+                        } if *f2 <= 1.0 => {
                             let new_factor = f1 * f2;
                             let mut input = base.clone();
                             for node in skipped.iter().rev() {
@@ -153,6 +166,8 @@ impl Optimizer {
                                 return Some(input); // they cancel out
                             }
                             return Some(Arc::new(Plan::SaturationChange {
+                                expect_on: input.output_on(),
+                                output_on: plan.output_on(),
                                 input,
                                 factor: new_factor,
                             }));
@@ -182,7 +197,11 @@ impl Optimizer {
                 let mut skipped: Vec<Arc<Plan>> = vec![]; // nodes between the two, top first
                 loop {
                     match &*next {
-                        Plan::ColorChange { input: base, strength: a2 } => {
+                        Plan::ColorChange {
+                            input: base,
+                            strength: a2,
+                            ..
+                        } => {
                             let new_strength = if *a1 <= 0.5 && *a2 <= 0.5 {
                                 2.0 * a1 * a2
                             } else if *a1 >= 0.5 && *a2 >= 0.5 {
@@ -199,6 +218,8 @@ impl Optimizer {
                                 return Some(input); // no-op
                             }
                             return Some(Arc::new(Plan::ColorChange {
+                                expect_on: input.output_on(),
+                                output_on: plan.output_on(),
                                 input,
                                 strength: new_strength,
                             }));
@@ -217,10 +238,22 @@ impl Optimizer {
         let condense_adjacent_trims = Rule {
             name: "Condense Adjacent Trims".to_string(),
             apply: |plan| {
-                let Plan::Trim { input, start: s1, end: e1 } = plan else {
+                let Plan::Trim {
+                    input,
+                    start: s1,
+                    end: e1,
+                    ..
+                } = plan
+                else {
                     return None;
                 };
-                let Plan::Trim { input: base, start: s2, end: e2 } = &**input else {
+                let Plan::Trim {
+                    input: base,
+                    start: s2,
+                    end: e2,
+                    ..
+                } = &**input
+                else {
                     return None;
                 };
                 // seconds -> frames is floored, which only adds up exactly at a whole-number fps
@@ -237,16 +270,28 @@ impl Optimizer {
                     input: base.clone(),
                     start,
                     end,
+                    expect_on: input.expects()[0],
+                    output_on: plan.output_on(),
                 }));
             },
         };
         let condense_adjacent_fps_changes = Rule {
             name: "Condense Adjacent Fps Changes".to_string(),
             apply: |plan| {
-                let Plan::FpsChange { input, target: outer } = plan else {
+                let Plan::FpsChange {
+                    input,
+                    target: outer,
+                    ..
+                } = plan
+                else {
                     return None;
                 };
-                let Plan::FpsChange { input: base, target: inner } = &**input else {
+                let Plan::FpsChange {
+                    input: base,
+                    target: inner,
+                    ..
+                } = &**input
+                else {
                     return None;
                 };
                 let num = inner.numerator() as i64 * outer.denominator() as i64;
@@ -257,13 +302,21 @@ impl Optimizer {
                 return Some(Arc::new(Plan::FpsChange {
                     input: base.clone(),
                     target: *outer,
+                    expect_on: input.expects()[0],
+                    output_on: plan.output_on(),
                 }));
             },
         };
         let condense_adjacent_crops = Rule {
             name: "Condense Adjacent Crops".to_string(),
             apply: |plan| {
-                let Plan::Crop { left_x: lx1, left_y: ly1, right_x: rx1, right_y: ry1, .. } = plan
+                let Plan::Crop {
+                    left_x: lx1,
+                    left_y: ly1,
+                    right_x: rx1,
+                    right_y: ry1,
+                    ..
+                } = plan
                 else {
                     return None;
                 };
@@ -271,7 +324,14 @@ impl Optimizer {
                 let mut skipped: Vec<Arc<Plan>> = vec![]; // nodes between the two, top first
                 loop {
                     match &*next {
-                        Plan::Crop { input: base, left_x: lx2, left_y: ly2, right_x: rx2, right_y: ry2 } => {
+                        Plan::Crop {
+                            input: base,
+                            left_x: lx2,
+                            left_y: ly2,
+                            right_x: rx2,
+                            right_y: ry2,
+                            ..
+                        } => {
                             let (left_x, left_y) = (*lx1.max(lx2), *ly1.max(ly2));
                             let (right_x, right_y) = (*rx1.min(rx2), *ry1.min(ry2));
                             if left_x >= right_x || left_y >= right_y {
@@ -282,6 +342,8 @@ impl Optimizer {
                                 input = Arc::new(node.with_inputs(vec![input]));
                             }
                             return Some(Arc::new(Plan::Crop {
+                                expect_on: input.output_on(),
+                                output_on: plan.output_on(),
                                 input,
                                 left_x,
                                 left_y,
@@ -319,6 +381,7 @@ impl Optimizer {
         let temp_megapixels = 1080.0f32 * 1920.0 / 1e6;
         let mut plan = base_plan;
         let mut i = 0;
+        //first pass, identity + location optimizations
         loop {
             println!("[LOG] Optimization loop {i}");
             let mut changed = false;
@@ -335,7 +398,7 @@ impl Optimizer {
                 );
                 if optimizations > 0 {
                     changed = true;
-                    plan = new_plan; 
+                    plan = new_plan;
                 }
             }
             i += 1;
@@ -344,6 +407,66 @@ impl Optimizer {
             }
         }
 
-        return plan.to_graph(ctx, &kernels);
+        let skip_unnecessary_pcie_jumps = Rule {
+            name: "Skip Unnecessary PCIe Jumps".to_owned(),
+            apply: |plan| {
+                //always jumps to GPU regardless of where it came in
+                let on_gpu = |node: &Plan| {
+                    matches!(
+                        node,
+                        Plan::Load { .. }
+                            | Plan::ColorChange { .. }
+                            | Plan::Transform { .. }
+                            | Plan::Crop { .. }
+                            | Plan::Pancake { .. }
+                            | Plan::Blur { .. }
+                            | Plan::SaturationChange { .. }
+                    )
+                };
+                //does not need PCIe transfer regardless of if it came in on GPU or CPU and regardless of if it needs outputting on CPU or GPU
+                let transparent = |node: &Plan| {
+                    matches!(
+                        node,
+                        Plan::Trim { .. }
+                            | Plan::Split { .. }
+                            | Plan::FpsChange { .. }
+                            | Plan::Concat { .. }
+                    )
+                };
+                let base = plan;
+                if !(transparent(base) || on_gpu(base)) {
+                    return None;
+                }
+                let mut changed = false;
+                let mut expects = base.expects();
+                let mut new_inputs = vec![];
+                for (i, input) in base.inputs().into_iter().enumerate() {
+                    let want_gpu =
+                        on_gpu(input) || (transparent(input) && base.output_on() == Processor::Gpu);
+                    if want_gpu && input.output_on() != Processor::Gpu {
+                        new_inputs.push(Arc::new(input.with_output_on(Processor::Gpu)));
+                        expects[i] = Processor::Gpu;
+                        changed = true;
+                    } else {
+                        new_inputs.push(input.clone());
+                    }
+                }
+                if !changed {
+                    return None;
+                }
+                return Some(Arc::new(base.with_inputs(new_inputs).with_expects(expects)));
+            },
+        };
+        let old_cost = plan.cost(temp_megapixels);
+        let (new_plan, opt_count) = skip_unnecessary_pcie_jumps.execute(&plan, (2.0 * 1e6) as u64);
+        let new_cost = new_plan.cost(temp_megapixels);
+        println!(
+            "[LOG] {} has executed {} optimizations for an estimated speedup of {:.2} seconds or {:.1}%",
+            skip_unnecessary_pcie_jumps.name,
+            opt_count,
+            (old_cost - new_cost) / 1e6,
+            (old_cost - new_cost) / old_cost * 100.0
+        );
+        return plan.to_graph(&ctx.new_stream().unwrap(), &kernels);
     }
 }

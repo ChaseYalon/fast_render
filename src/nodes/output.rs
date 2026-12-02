@@ -1,5 +1,7 @@
 use crate::nodes::load::cuda_device;
-use crate::nodes::{BlankNode, Frame, HashOutput, Node, node::Timings};
+use crate::nodes::{
+    BlankNode, CpuFrame, Frame, HashOutput, Node, PinnedPool, Processor, node::Timings,
+};
 use crate::project::ProjectConfig;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -19,10 +21,12 @@ pub struct Output {
     pub(crate) config: ProjectConfig,
     cuda_fn: CudaFunction,
     stream: Arc<CudaStream>,
+    pool: PinnedPool,
+    expect_on: Processor,
     time: Timings,
     /// (every n frames, probe); its time is excluded from Output's own
-    pub(crate) probe: Option<(u32, Box<dyn FnMut() -> f32>)>,
-    pub(crate) probe_samples: Vec<f32>,
+    pub(crate) probe: Option<(u32, Box<dyn FnMut() -> (f32, f32, f32)>)>,
+    pub(crate) probe_samples: Vec<(f32, f32, f32)>,
     #[cfg(feature = "instrument")]
     pub times: (u128, u128, u128),
 }
@@ -77,19 +81,31 @@ impl GpuEncode {
         let (out_y, y_pitch) = (raw.data[0] as sys::CUdeviceptr, raw.linesize[0]);
         let (out_uv, uv_pitch) = (raw.data[1] as sys::CUdeviceptr, raw.linesize[1]);
 
-        stream.memcpy_htod(&f.y[..], &mut self.y).unwrap();
-        stream.memcpy_htod(&f.u[..], &mut self.u).unwrap();
-        stream.memcpy_htod(&f.v[..], &mut self.v).unwrap();
-        if let Some(a) = &f.a {
-            stream.memcpy_htod(&a[..], &mut self.a).unwrap();
+        if let Frame::Cpu(c) = f {
+            stream.memcpy_htod(&c.y[..], &mut self.y).unwrap();
+            stream.memcpy_htod(&c.u[..], &mut self.u).unwrap();
+            stream.memcpy_htod(&c.v[..], &mut self.v).unwrap();
+            if let Some(a) = &c.a {
+                stream.memcpy_htod(&a[..], &mut self.a).unwrap();
+            }
         }
-        let has_a = f.a.is_some() as i32;
-        let (w, h) = (f.width as i32, f.height as i32);
+        let (y, u, v, a, has_a) = match f {
+            Frame::Cpu(c) => (&self.y, &self.u, &self.v, &self.a, c.a.is_some()),
+            Frame::Gpu(g) => (
+                &*g.y,
+                &*g.u,
+                &*g.v,
+                g.a.as_deref().unwrap_or(&self.a),
+                g.a.is_some(),
+            ),
+        };
+        let has_a = has_a as i32;
+        let (w, h) = (f.width() as i32, f.height() as i32);
         let mut b = stream.launch_builder(cuda_fn);
-        b.arg(&self.y)
-            .arg(&self.u)
-            .arg(&self.v)
-            .arg(&self.a)
+        b.arg(y)
+            .arg(u)
+            .arg(v)
+            .arg(a)
             .arg(&has_a)
             .arg(&w)
             .arg(&h)
@@ -118,7 +134,7 @@ fn blend(value: u8, background: u8, alpha: u8) -> u8 {
 }
 
 /// Composites a frame with alpha onto black, so the encoder gets a fully opaque frame.
-fn flatten(mut f: Frame) -> Frame {
+fn flatten(mut f: CpuFrame) -> CpuFrame {
     let Some(alpha) = f.a.take() else {
         return f;
     };
@@ -154,7 +170,7 @@ fn flatten(mut f: Frame) -> Frame {
 
 /// Writes a 4:2:2 frame into a 4:2:0 ffmpeg frame: luma is copied as-is and each
 /// output chroma row is the average of the two 4:2:2 chroma rows it covers.
-fn write_420(f: &Frame, dst: &mut Video) {
+fn write_420(f: &CpuFrame, dst: &mut Video) {
     let w = f.width as usize;
     let cw = w / 2;
 
@@ -251,12 +267,14 @@ impl Output {
         let time_base = fps.invert();
         // NVENC fed straight from GPU memory if we can, otherwise any H.264 encoder fed from the host
         let mut gpu = None;
-        let on_gpu = encoder::find_by_name("h264_nvenc").and_then(|c| {
-            let g = GpuEncode::new(&self.stream, w, h)?;
-            let e = open_encoder(c, w, h, fps, global_header, Some(g.frames)).ok()?;
-            gpu = Some(g);
-            Some((c, e))
-        });
+        let on_gpu = encoder::find_by_name("h264_nvenc")
+            .filter(|_| self.expect_on == Processor::Gpu)
+            .and_then(|c| {
+                let g = GpuEncode::new(&self.stream, w, h)?;
+                let e = open_encoder(c, w, h, fps, global_header, Some(g.frames)).ok()?;
+                gpu = Some(g);
+                Some((c, e))
+            });
         let (codec, mut enc) = match on_gpu {
             Some(opened) => opened,
             None => ["h264_nvenc", "libx264"]
@@ -289,11 +307,11 @@ impl Output {
         let mut i = 0;
         while let Some(frame) = next {
             assert!(
-                frame.width == w && frame.height == h,
+                frame.width() == w && frame.height() == h,
                 "frame {} is {}x{} but the project is {}x{}",
                 i,
-                frame.width,
-                frame.height,
+                frame.width(),
+                frame.height(),
                 w,
                 h
             );
@@ -306,7 +324,7 @@ impl Output {
                     &mut on_gpu
                 }
                 None => {
-                    let frame = flatten(frame);
+                    let frame = flatten(self.pool.to_cpu(frame));
                     // the encoder may still hold a reference to last frame's buffers; if so this gives us fresh ones
                     unsafe {
                         assert!(ffi::av_frame_make_writable(yuv420.as_mut_ptr()) >= 0);
@@ -381,6 +399,7 @@ impl Output {
         config: ProjectConfig,
         cuda_fn: CudaFunction,
         stream: Arc<CudaStream>,
+        expect_on: Processor,
     ) -> Output {
         return Output {
             output_file_name: output_file_name.to_string(),
@@ -388,6 +407,8 @@ impl Output {
             hash: 0,
             config,
             cuda_fn,
+            pool: PinnedPool::new(stream.clone()),
+            expect_on,
             stream,
             time: Timings(0, 0),
             probe: None,

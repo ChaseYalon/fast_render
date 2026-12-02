@@ -82,7 +82,11 @@ impl Probe {
         };
     }
 
-    fn once(&mut self) -> f32 {
+    /// Megabytes in one probe plane.
+    const MB: f32 = (Self::W * Self::H) as f32 / 1e6;
+
+    /// (total, upload, download) us.
+    fn once(&mut self) -> (f32, f32, f32) {
         let (w, h, radius) = (Self::W, Self::H, 4i32);
         let cfg = LaunchConfig::for_num_elems(self.frame.len() as u32);
         let (horizontal, vertical) = (1i32, 0i32);
@@ -92,6 +96,8 @@ impl Probe {
             .unwrap()
             .copy_from_slice(&self.frame);
         let input = self.s.clone_htod(&self.pinned).unwrap();
+        self.s.synchronize().unwrap();
+        let up = t.elapsed().as_micros() as f32;
         let mut b = self.s.launch_builder(&self.blur);
         b.arg(&input)
             .arg(&mut self.tmp)
@@ -110,28 +116,37 @@ impl Probe {
             .arg(&radius)
             .arg(&vertical);
         unsafe { b.launch(cfg) }.unwrap();
+        self.s.synchronize().unwrap();
+        let t_down = Instant::now();
         self.s.memcpy_dtoh(&self.out, &mut self.pinned).unwrap();
         self.s.synchronize().unwrap();
-        return t.elapsed().as_micros() as f32;
+        self.frame.copy_from_slice(self.pinned.as_slice().unwrap());
+        let down = t_down.elapsed().as_micros() as f32;
+        return (t.elapsed().as_micros() as f32, up, down);
     }
 
-    /// Waits for the render's in-flight GPU work, then the median of 3 runs after 1 warm-up.
-    fn sample(&mut self) -> f32 {
+    /// Waits for the render's in-flight GPU work, then the median of 3 runs after 1 warm-up,
+    /// as (total us, upload us per MB, download us per MB).
+    fn sample(&mut self) -> (f32, f32, f32) {
         self.ctx.synchronize().unwrap();
         self.once();
-        let mut runs = [self.once(), self.once(), self.once()];
-        return median(&mut runs);
+        let runs = [self.once(), self.once(), self.once()];
+        return (
+            median(&mut runs.map(|r| r.0)),
+            median(&mut runs.map(|r| r.1)) / Self::MB,
+            median(&mut runs.map(|r| r.2)) / Self::MB,
+        );
     }
 }
 
 /// Builds and renders `text` with the probe sampled every PROBE_EVERY_FRAMES frames,
 /// deletes the video, returns the plan, the graph built from it, its megapixels and the median
-/// probe us. None if the graph panicked.
+/// probe (total us, upload us per MB, download us per MB). None if the graph panicked.
 fn render(
     text: String,
     ctx: &Arc<CudaContext>,
     kernels: &Kernels,
-) -> Option<(Arc<Plan>, Node, f32, f32)> {
+) -> Option<(Arc<Plan>, Node, f32, (f32, f32, f32))> {
     let r = panic::catch_unwind(panic::AssertUnwindSafe(|| render_inner(text, ctx, kernels)));
     if r.is_err() {
         ctx.synchronize().ok();
@@ -143,9 +158,9 @@ fn render_inner(
     text: String,
     ctx: &Arc<CudaContext>,
     kernels: &Kernels,
-) -> (Arc<Plan>, Node, f32, f32) {
+) -> (Arc<Plan>, Node, f32, (f32, f32, f32)) {
     let (plan, cfg) = GraphBuilder::new().build(text);
-    let Node::Output(mut o) = plan.to_graph(ctx, kernels) else {
+    let Node::Output(mut o) = plan.to_graph(&ctx.new_stream().unwrap(), kernels) else {
         unreachable!()
     };
     let mut probe = Probe::new(ctx, kernels);
@@ -163,12 +178,16 @@ fn render_inner(
     if samples.is_empty() {
         samples.push(Probe::new(ctx, kernels).sample()); // shorter than PROBE_EVERY_FRAMES
     }
-    let probe_us = median(&mut samples);
+    let probe = (
+        median(&mut samples.iter().map(|s| s.0).collect::<Vec<_>>()),
+        median(&mut samples.iter().map(|s| s.1).collect::<Vec<_>>()),
+        median(&mut samples.iter().map(|s| s.2).collect::<Vec<_>>()),
+    );
     return (
         plan,
         Node::Output(o),
         (cfg.width * cfg.height) as f32 / 1e6,
-        probe_us,
+        probe,
     );
 }
 
@@ -262,9 +281,11 @@ struct Row {
 pub fn run(ctx: &Arc<CudaContext>, kernels: &Kernels, train: usize, eval: usize) {
     let mut rows: Vec<Row> = vec![];
     let mut graph_probe: Vec<f32> = vec![];
+    let mut graph_transfer: Vec<(f32, f32)> = vec![];
     let mut fails = 0;
     for i in 0..train {
-        let Some((plan, root, mp, probe_us)) = render(Fuzzer::new().fuzz(false), ctx, kernels)
+        let Some((plan, root, mp, (probe_us, up, down))) =
+            render(Fuzzer::new().fuzz(false), ctx, kernels)
         else {
             println!("[Tune] {} train {}/{train} panicked, skipped", now(), i + 1);
             fails += 1;
@@ -281,6 +302,7 @@ pub fn run(ctx: &Arc<CudaContext>, kernels: &Kernels, train: usize, eval: usize)
         );
         let g = graph_probe.len();
         graph_probe.push(probe_us);
+        graph_transfer.push((up, down));
         let mut nodes = vec![];
         all_nodes(&plan, &root, &mut nodes);
         for (p, n) in nodes {
@@ -309,11 +331,25 @@ pub fn run(ctx: &Arc<CudaContext>, kernels: &Kernels, train: usize, eval: usize)
         r.y /= speed[r.graph];
     }
 
+    // measured by the probe, scaled to the reference machine like everything else
+    let upload = median(
+        &mut (0..graph_transfer.len())
+            .map(|g| graph_transfer[g].0 / speed[g] as f32)
+            .collect::<Vec<_>>(),
+    );
+    let download = median(
+        &mut (0..graph_transfer.len())
+            .map(|g| graph_transfer[g].1 / speed[g] as f32)
+            .collect::<Vec<_>>(),
+    );
+    cost_weights::set("upload", &[upload, 0.0]);
+    cost_weights::set("download", &[download, 0.0]);
+
     let mut names: Vec<&str> = rows.iter().map(|r| r.name).collect();
     names.sort();
     names.dedup();
     let mut report = format!(
-        "\nprobe ref {probe_ref:.0} us; ms below are reference-machine ms\n\
+        "\nprobe ref {probe_ref:.0} us; upload {upload:.0} us/MB, download {download:.0} us/MB; ms below are reference-machine ms\n\
          {:<20} {:>6} {:>12} {:>12} {:>8}  weights\n",
         "node", "count", "measured ms", "fitted ms", "error"
     );
@@ -422,7 +458,7 @@ rank = share of pairwise gaps ordered right, gap error = |predicted - measured g
     let (mut all, n, mut fails) = ((0.0, 0.0, 0.0), graphs.len(), 0);
     let mut ranks: Vec<f32> = vec![];
     for (k, (file, text)) in graphs.into_iter().enumerate() {
-        let Some((plan, root, mp, probe_us)) = render(text, ctx, kernels) else {
+        let Some((plan, root, mp, (probe_us, _, _))) = render(text, ctx, kernels) else {
             println!("[Tune] {} eval {}/{n} panicked, skipped", now(), k + 1);
             fails += 1;
             if fails == MAX_FAILS {
