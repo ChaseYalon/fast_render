@@ -44,8 +44,15 @@ impl Rule {
         return Arc::new(plan.with_inputs(new));
     }
 }
+/// Frames a buffer after a Load decodes ahead of what reads it.
+const LOAD_BUFFER_DEPTH: usize = 3;
+/// Frames a buffer before the Output renders ahead of the encoder.
+const OUTPUT_BUFFER_DEPTH: usize = 3;
+
 pub struct Optimizer {
     rules: Vec<Rule>,
+    /// Put a Buffer after every Load and before the Output (`--no-buffer` turns it off).
+    pub buffer: bool,
 }
 impl Optimizer {
     pub fn new() -> Optimizer {
@@ -374,6 +381,7 @@ impl Optimizer {
                 condense_adjacent_fps_changes,
                 condense_adjacent_crops,
             ],
+            buffer: true,
         };
     }
 
@@ -467,6 +475,170 @@ impl Optimizer {
             (old_cost - new_cost) / 1e6,
             (old_cost - new_cost) / old_cost * 100.0
         );
+        // Last, so no rule above has to look through a Buffer. Overlaps the work that blocks
+        // the reading thread: decoding (after each Load) and the encoder (before the Output).
+        if self.buffer {
+            let add_buffers = buffer_rule();
+            let (buffered, count) = add_buffers.execute(&plan, (2.0 * 1e6) as u64);
+            println!("[LOG] {} added {} buffers", add_buffers.name, count);
+            plan = buffered;
+        }
         return plan.to_graph(&ctx.new_stream().unwrap(), &kernels);
+    }
+}
+
+/// Puts a Buffer after every Load and between the Output and its input.
+fn buffer_rule() -> Rule {
+    return Rule {
+        name: "Buffer Loads and Output".to_owned(),
+        apply: |plan| {
+            let buffer = |input: &Arc<Plan>, depth| {
+                Arc::new(Plan::Buffer {
+                    input: input.clone(),
+                    depth,
+                })
+            };
+            let is_load = |p: &Plan| matches!(p, Plan::Load { .. });
+            return match plan {
+                // what's already buffered stays as it is
+                Plan::Buffer { .. } => None,
+                Plan::Output { input, .. } => {
+                    if matches!(**input, Plan::Buffer { .. }) {
+                        return None;
+                    }
+                    // a bare Load under the Output gets a single buffer
+                    let depth = if is_load(input) {
+                        LOAD_BUFFER_DEPTH
+                    } else {
+                        OUTPUT_BUFFER_DEPTH
+                    };
+                    Some(Arc::new(plan.with_inputs(vec![buffer(input, depth)])))
+                }
+                _ => {
+                    let inputs = plan.inputs();
+                    if !inputs.iter().any(|i| is_load(i)) {
+                        return None;
+                    }
+                    let inputs = inputs
+                        .into_iter()
+                        .map(|i| {
+                            if is_load(i) {
+                                buffer(i, LOAD_BUFFER_DEPTH)
+                            } else {
+                                i.clone()
+                            }
+                        })
+                        .collect();
+                    Some(Arc::new(plan.with_inputs(inputs)))
+                }
+            };
+        },
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nodes::Processor::{Cpu, Gpu};
+    use crate::project::ProjectConfig;
+    use ffmpeg_next::Rational;
+
+    fn load(on: Processor) -> Arc<Plan> {
+        return Arc::new(Plan::load("media/vid1.mp4").with_output_on(on));
+    }
+    fn fps_change(input: Arc<Plan>) -> Arc<Plan> {
+        let on = input.output_on();
+        return Arc::new(Plan::FpsChange {
+            input,
+            target: Rational::new(30, 1),
+            expect_on: on,
+            output_on: on,
+        });
+    }
+    fn output(input: Arc<Plan>) -> Arc<Plan> {
+        return Arc::new(Plan::Output {
+            file: "out.mp4".to_string(),
+            expect_on: input.output_on(),
+            input,
+            config: ProjectConfig {
+                width: 1920,
+                height: 1080,
+                fps: Rational::new(30, 1),
+            },
+        });
+    }
+    /// The plan's shape, e.g. `output_cpu(buffer3(load))`.
+    fn shape(p: &Plan) -> String {
+        let name = match p {
+            Plan::Buffer { depth, .. } => format!("buffer{depth}"),
+            _ => p.cost_key().to_string(),
+        };
+        let inputs: Vec<String> = p.inputs().iter().map(|i| shape(i)).collect();
+        return if inputs.is_empty() {
+            name
+        } else {
+            format!("{name}({})", inputs.join(","))
+        };
+    }
+    /// The check `to_graph` makes before building: each input is where its reader expects it.
+    fn devices_agree(p: &Plan) -> bool {
+        return p
+            .inputs()
+            .iter()
+            .zip(p.expects())
+            .all(|(i, e)| i.output_on() == e && devices_agree(i));
+    }
+    fn buffered(p: &Arc<Plan>) -> (Arc<Plan>, u64) {
+        return buffer_rule().execute(p, 10_000_000);
+    }
+
+    #[test]
+    fn buffers_every_load_and_the_output() {
+        let concat = Arc::new(Plan::Concat {
+            inputs: vec![load(Cpu), fps_change(load(Cpu))],
+            expect_on: Cpu,
+            output_on: Cpu,
+        });
+        let (p, count) = buffered(&output(concat));
+        assert_eq!(
+            shape(&p),
+            "output_cpu(buffer3(concat(buffer3(load),fps_change(buffer3(load)))))"
+        );
+        assert_eq!(count, 3);
+        assert!(devices_agree(&p));
+    }
+
+    #[test]
+    fn a_load_straight_into_the_output_gets_one_buffer() {
+        let (p, _) = buffered(&output(load(Gpu)));
+        assert_eq!(shape(&p), "output(buffer3(load_gpu))");
+    }
+
+    #[test]
+    fn running_it_twice_adds_nothing() {
+        let (once, _) = buffered(&output(fps_change(load(Cpu))));
+        let (twice, count) = buffered(&once);
+        assert_eq!(count, 0);
+        assert_eq!(shape(&once), shape(&twice));
+    }
+
+    #[test]
+    fn a_buffer_outputs_where_its_input_does() {
+        for on in [Cpu, Gpu] {
+            let (p, _) = buffered(&output(fps_change(load(on))));
+            assert!(devices_agree(&p), "{on:?}");
+            let Plan::Output { input, .. } = &*p else {
+                unreachable!()
+            };
+            assert_eq!(input.output_on(), on);
+        }
+        // moving a buffer's output moves its input's
+        let b = Plan::Buffer {
+            input: load(Cpu),
+            depth: 3,
+        };
+        let moved = b.with_output_on(Gpu);
+        assert_eq!(moved.output_on(), Gpu);
+        assert_eq!(moved.inputs()[0].output_on(), Gpu);
     }
 }

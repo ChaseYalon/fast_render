@@ -8,6 +8,7 @@ use crate::cost_weights;
 use crate::nodes::{
     Node, Processor,
     blur::Blur,
+    buffer::Buffer,
     color_change::ColorChange,
     concat::Concat,
     crop::Crop,
@@ -115,6 +116,9 @@ pub enum Plan {
         expect_b_on: Processor,
         output_on: Processor,
     },
+    /// Runs `input` on its own thread, up to `depth` frames ahead of whatever reads it. It
+    /// doesn't move frames between devices: it outputs on whatever its input outputs on.
+    Buffer { input: Arc<Plan>, depth: usize },
 }
 
 /// Frame index `seconds` in at `fps`.
@@ -153,7 +157,8 @@ impl Plan {
             | Plan::Blur { input, .. }
             | Plan::SaturationChange { input, .. }
             | Plan::Split { input, .. }
-            | Plan::FpsChange { input, .. } => vec![input],
+            | Plan::FpsChange { input, .. }
+            | Plan::Buffer { input, .. } => vec![input],
         };
     }
 
@@ -182,7 +187,8 @@ impl Plan {
             | Plan::Blur { input, .. }
             | Plan::SaturationChange { input, .. }
             | Plan::Split { input, .. }
-            | Plan::FpsChange { input, .. } => *input = next(),
+            | Plan::FpsChange { input, .. }
+            | Plan::Buffer { input, .. } => *input = next(),
         }
         return plan;
     }
@@ -191,6 +197,8 @@ impl Plan {
         let mut plan = self.clone();
         match &mut plan {
             Plan::Output { .. } => panic!("output writes to disk, it has no output device"),
+            // a buffer outputs wherever its input does
+            Plan::Buffer { input, .. } => *input = Arc::new(input.with_output_on(d)),
             Plan::Load { output_on, .. }
             | Plan::Concat { output_on, .. }
             | Plan::ColorChange { output_on, .. }
@@ -215,6 +223,8 @@ impl Plan {
         let mut plan = self.clone();
         match &mut plan {
             Plan::Load { .. } => {}
+            // it expects its input on whatever the input outputs on; there's nothing to set
+            Plan::Buffer { .. } => {}
             Plan::Concat { expect_on, .. } => *expect_on = next(),
             Plan::Pancake {
                 expect_bottom_on,
@@ -248,6 +258,7 @@ impl Plan {
     pub fn output_on(&self) -> Processor {
         return match self {
             Plan::Output { .. } => panic!("output writes to disk, it has no output device"),
+            Plan::Buffer { input, .. } => input.output_on(),
             Plan::Load { output_on, .. }
             | Plan::Concat { output_on, .. }
             | Plan::ColorChange { output_on, .. }
@@ -267,6 +278,7 @@ impl Plan {
     pub fn expects(&self) -> Vec<Processor> {
         return match self {
             Plan::Load { .. } => vec![],
+            Plan::Buffer { input, .. } => vec![input.output_on()],
             Plan::Concat {
                 inputs, expect_on, ..
             } => vec![*expect_on; inputs.len()],
@@ -467,6 +479,17 @@ impl Plan {
                 stream.clone(),
                 *output_on,
             )),
+            Plan::Buffer { input, depth } => {
+                // the worker builds its own copy of the input, on its own stream, so its GPU
+                // work isn't queued behind (or in front of) the reader's
+                let ctx = stream.context().clone();
+                let (input, kernels) = (input.clone(), kernels.clone());
+                let build: crate::nodes::buffer::Build = Arc::new(move || {
+                    ctx.bind_to_thread().unwrap();
+                    input.to_graph(&ctx.new_stream().unwrap(), &kernels)
+                });
+                Node::Buffer(Buffer::new(build, *depth, self.fps(), self.frame_count()))
+            }
         };
     }
 
@@ -573,7 +596,7 @@ impl Plan {
         };
         return match self {
             Plan::Load { output_on, .. } => convert(self, Processor::Gpu, *output_on) * frames,
-            Plan::Output { .. } => 0.0,
+            Plan::Output { .. } | Plan::Buffer { .. } => 0.0,
             Plan::Trim {
                 expect_on,
                 output_on,
@@ -638,6 +661,7 @@ impl Plan {
             Plan::Split { .. } => "split",
             Plan::FpsChange { .. } => "fps_change",
             Plan::Transition { .. } => "transition",
+            Plan::Buffer { .. } => "buffer",
         };
     }
 

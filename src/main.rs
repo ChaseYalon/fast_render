@@ -144,6 +144,7 @@ fn main() {
                 let builder = GraphBuilder::new();
                 let (plan, _) = builder.build(text);
                 let mut optimizer = Optimizer::new();
+                optimizer.buffer = !args.contains(&"--no-buffer".to_string());
                 let root = if args.contains(&"--no-op".to_string()) {
                     plan.to_graph(&cuda_ctx.new_stream().unwrap(), &kernels)
                 } else {
@@ -200,6 +201,7 @@ fn main() {
     let builder = GraphBuilder::new();
     let (plan, _) = builder.build(text);
     let mut optimizer = Optimizer::new();
+    optimizer.buffer = !args.contains(&"--no-buffer".to_string());
     let root = if args.contains(&"--no-op".to_string()) {
         plan.to_graph(&cuda_ctx.new_stream().unwrap(), &kernels)
     } else {

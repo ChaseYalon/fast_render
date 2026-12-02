@@ -27,6 +27,7 @@ fn test1() {
         file,
         input,
         config,
+        ..
     } = &*o
     {
         assert!(*config == c);

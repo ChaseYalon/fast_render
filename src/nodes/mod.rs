@@ -1,4 +1,5 @@
 pub mod blur;
+pub mod buffer;
 pub mod color_change;
 pub mod concat;
 pub mod crop;

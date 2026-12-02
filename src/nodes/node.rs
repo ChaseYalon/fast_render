@@ -1,7 +1,8 @@
 use crate::nodes::{
-    blur::Blur, color_change::ColorChange, concat::Concat, crop::Crop, fps_change::FpsChange,
-    load::Load, output::Output, pancake::Pancake, saturation_change::SaturationChange,
-    split::Split, transform::Transform, transition::Transition, trim::Trim,
+    blur::Blur, buffer::Buffer, color_change::ColorChange, concat::Concat, crop::Crop,
+    fps_change::FpsChange, load::Load, output::Output, pancake::Pancake,
+    saturation_change::SaturationChange, split::Split, transform::Transform,
+    transition::Transition, trim::Trim,
 };
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 use ffmpeg_next::Rational;
@@ -201,6 +202,7 @@ pub enum Node {
     Split(Split),
     FpsChange(FpsChange),
     Transition(Transition),
+    Buffer(Buffer),
 }
 impl BlankNode for Node {
     fn next_frame(&mut self) -> Option<Frame> {
@@ -218,6 +220,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.next_frame(),
             Self::FpsChange(f) => f.next_frame(),
             Self::Transition(t) => t.next_frame(),
+            Self::Buffer(b) => b.next_frame(),
         };
     }
     fn reset(&mut self) {
@@ -235,6 +238,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.reset(),
             Self::FpsChange(f) => f.reset(),
             Self::Transition(t) => t.reset(),
+            Self::Buffer(b) => b.reset(),
         };
     }
     fn node_hash(&mut self) {
@@ -252,6 +256,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.node_hash(),
             Self::FpsChange(f) => f.node_hash(),
             Self::Transition(t) => t.node_hash(),
+            Self::Buffer(b) => b.node_hash(),
         };
     }
     fn get_hash(&self) -> HashOutput {
@@ -269,6 +274,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.get_hash(),
             Self::FpsChange(f) => f.get_hash(),
             Self::Transition(t) => t.get_hash(),
+            Self::Buffer(b) => b.get_hash(),
         };
     }
     fn fps(&mut self) -> Rational {
@@ -286,6 +292,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.fps(),
             Self::FpsChange(f) => f.fps(),
             Self::Transition(t) => t.fps(),
+            Self::Buffer(b) => b.fps(),
         };
     }
     fn frame_count(&mut self) -> u64 {
@@ -303,6 +310,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.frame_count(),
             Self::FpsChange(f) => f.frame_count(),
             Self::Transition(t) => t.frame_count(),
+            Self::Buffer(b) => b.frame_count(),
         };
     }
     fn time(&self) -> Timings {
@@ -320,6 +328,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.time(),
             Self::FpsChange(f) => f.time(),
             Self::Transition(t) => t.time(),
+            Self::Buffer(b) => b.time(),
         };
     }
     fn previous_nodes(&self) -> Vec<&Node> {
@@ -337,6 +346,7 @@ impl BlankNode for Node {
             Self::Split(s) => s.previous_nodes(),
             Self::FpsChange(f) => f.previous_nodes(),
             Self::Transition(t) => t.previous_nodes(),
+            Self::Buffer(b) => b.previous_nodes(),
         };
     }
 }
