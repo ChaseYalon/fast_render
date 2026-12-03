@@ -421,6 +421,7 @@ impl Optimizer {
                             | Plan::Pancake { .. }
                             | Plan::Blur { .. }
                             | Plan::SaturationChange { .. }
+                            | Plan::Transition { .. }
                     )
                 };
                 //does not need PCIe transfer regardless of if it came in on GPU or CPU and regardless of if it needs outputting on CPU or GPU
@@ -434,15 +435,17 @@ impl Optimizer {
                     )
                 };
                 let base = plan;
-                if !(transparent(base) || on_gpu(base)) {
+                let is_output = matches!(base, Plan::Output { .. });
+                if !(transparent(base) || on_gpu(base) || is_output) {
                     return None;
                 }
                 let mut changed = false;
                 let mut expects = base.expects();
                 let mut new_inputs = vec![];
                 for (i, input) in base.inputs().into_iter().enumerate() {
-                    let want_gpu =
-                        on_gpu(input) || (transparent(input) && base.output_on() == Processor::Gpu);
+                    let want_gpu = is_output
+                        || on_gpu(input)
+                        || (transparent(input) && base.output_on() == Processor::Gpu);
                     if want_gpu && input.output_on() != Processor::Gpu {
                         new_inputs.push(Arc::new(input.with_output_on(Processor::Gpu)));
                         expects[i] = Processor::Gpu;
@@ -467,6 +470,6 @@ impl Optimizer {
             (old_cost - new_cost) / 1e6,
             (old_cost - new_cost) / old_cost * 100.0
         );
-        return plan.to_graph(&ctx.new_stream().unwrap(), &kernels);
+        return new_plan.to_graph(&ctx.new_stream().unwrap(), &kernels);
     }
 }
