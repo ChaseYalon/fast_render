@@ -118,6 +118,9 @@ fn main() {
     #[cfg(feature = "instrument")]
     println!("[LOG] Instrumentation enabled");
     let cuda_ctx = CudaContext::new(0).unwrap();
+    // every buffer that crosses streams is ordered by hand (see Output::run), so cudarc's
+    // per-use event tracking is pure overhead; it only applies to buffers made after this
+    unsafe { cuda_ctx.disable_event_tracking() };
     let kernels = Kernels::new(&cuda_ctx);
     let args: Vec<String> = env::args().collect();
 

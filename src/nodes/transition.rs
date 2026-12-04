@@ -9,6 +9,7 @@ use ffmpeg_next::Rational;
 
 use crate::nodes::{
     BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, node::Timings,
+    pancake::opaque_plane,
 };
 
 #[derive(Clone, Copy, Hash)]
@@ -22,6 +23,68 @@ pub enum TransitionKind {
     Crossfade,
     Wipe(WipeDirection),
     DipToBlack,
+}
+
+pub(crate) fn blend(
+    s: &Arc<CudaStream>,
+    cuda_fn: &CudaFunction,
+    opaque: &CudaSlice<u8>,
+    kind: TransitionKind,
+    progress: f32,
+    a: &GpuFrame,
+    b: &GpuFrame,
+) -> GpuFrame {
+    assert!(
+        a.width == b.width && a.height == b.height,
+        "transition inputs must be the same size"
+    );
+    let len = a.y.len();
+    let a_alpha = a.a.as_deref().unwrap_or(opaque);
+    let b_alpha = b.a.as_deref().unwrap_or(opaque);
+
+    let mut out_y = unsafe { s.alloc::<u8>(len) }.unwrap();
+    let mut out_u = unsafe { s.alloc::<u8>(a.u.len()) }.unwrap();
+    let mut out_v = unsafe { s.alloc::<u8>(a.v.len()) }.unwrap();
+    let mut out_a = unsafe { s.alloc::<u8>(len) }.unwrap();
+
+    let num_pairs = (len / 2) as i32;
+    let width = a.width as i32;
+    let (kind, reverse) = match kind {
+        TransitionKind::Crossfade => (0i32, 0i32),
+        TransitionKind::Wipe(WipeDirection::LeftToRight) => (1, 0),
+        TransitionKind::Wipe(WipeDirection::RightToLeft) => (1, 1),
+        TransitionKind::DipToBlack => (2, 0),
+    };
+
+    let mut builder = s.launch_builder(cuda_fn);
+    builder
+        .arg(&*a.y)
+        .arg(&*a.u)
+        .arg(&*a.v)
+        .arg(a_alpha)
+        .arg(&*b.y)
+        .arg(&*b.u)
+        .arg(&*b.v)
+        .arg(b_alpha)
+        .arg(&mut out_y)
+        .arg(&mut out_u)
+        .arg(&mut out_v)
+        .arg(&mut out_a)
+        .arg(&num_pairs)
+        .arg(&width)
+        .arg(&kind)
+        .arg(&reverse)
+        .arg(&progress);
+    unsafe { builder.launch(LaunchConfig::for_num_elems(num_pairs as u32)) }.unwrap();
+
+    return GpuFrame {
+        width: a.width,
+        height: a.height,
+        y: Arc::new(out_y),
+        u: Arc::new(out_u),
+        v: Arc::new(out_v),
+        a: Some(Arc::new(out_a)),
+    };
 }
 
 pub struct Transition {
@@ -73,62 +136,8 @@ impl Transition {
     fn blend(&mut self, a: Frame, b: Frame, progress: f32) -> GpuFrame {
         let a = self.pool.to_gpu(a);
         let b = self.pool.to_gpu(b);
-        assert!(
-            a.width == b.width && a.height == b.height,
-            "transition inputs must be the same size"
-        );
-        let len = a.y.len();
-        let s = &self.stream;
-        if self.opaque.as_ref().is_none_or(|o| o.len() != len) {
-            self.opaque = Some(s.clone_htod(&vec![255u8; len]).unwrap());
-        }
-        let opaque = self.opaque.as_ref().unwrap();
-        let a_alpha = a.a.as_deref().unwrap_or(opaque);
-        let b_alpha = b.a.as_deref().unwrap_or(opaque);
-
-        let mut out_y = unsafe { s.alloc::<u8>(len) }.unwrap();
-        let mut out_u = unsafe { s.alloc::<u8>(a.u.len()) }.unwrap();
-        let mut out_v = unsafe { s.alloc::<u8>(a.v.len()) }.unwrap();
-        let mut out_a = unsafe { s.alloc::<u8>(len) }.unwrap();
-
-        let num_pairs = (len / 2) as i32;
-        let width = a.width as i32;
-        let (kind, reverse) = match self.kind {
-            TransitionKind::Crossfade => (0i32, 0i32),
-            TransitionKind::Wipe(WipeDirection::LeftToRight) => (1, 0),
-            TransitionKind::Wipe(WipeDirection::RightToLeft) => (1, 1),
-            TransitionKind::DipToBlack => (2, 0),
-        };
-
-        let mut builder = s.launch_builder(&self.cuda_fn);
-        builder
-            .arg(&*a.y)
-            .arg(&*a.u)
-            .arg(&*a.v)
-            .arg(a_alpha)
-            .arg(&*b.y)
-            .arg(&*b.u)
-            .arg(&*b.v)
-            .arg(b_alpha)
-            .arg(&mut out_y)
-            .arg(&mut out_u)
-            .arg(&mut out_v)
-            .arg(&mut out_a)
-            .arg(&num_pairs)
-            .arg(&width)
-            .arg(&kind)
-            .arg(&reverse)
-            .arg(&progress);
-        unsafe { builder.launch(LaunchConfig::for_num_elems(num_pairs as u32)) }.unwrap();
-
-        return GpuFrame {
-            width: a.width,
-            height: a.height,
-            y: Arc::new(out_y),
-            u: Arc::new(out_u),
-            v: Arc::new(out_v),
-            a: Some(Arc::new(out_a)),
-        };
+        let opaque = opaque_plane(&self.stream, &mut self.opaque, a.y.len());
+        return blend(&self.stream, &self.cuda_fn, opaque, self.kind, progress, &a, &b);
     }
 
     fn pick(&mut self) -> Option<Frame> {

@@ -43,21 +43,37 @@ impl ColorChange {
         };
     }
 
-    fn run_plane(&self, plane: &CudaSlice<u8>, is_chroma: bool) -> Arc<CudaSlice<u8>> {
+}
+
+pub(crate) fn color_change(
+    stream: &Arc<CudaStream>,
+    cuda_fn: &CudaFunction,
+    strength: f32,
+    f: &GpuFrame,
+) -> GpuFrame {
+    let run_plane = |plane: &CudaSlice<u8>, is_chroma: bool| {
         let n = plane.len();
-        let mut out = unsafe { self.cuda_stream.alloc::<u8>(n) }.unwrap();
+        let mut out = unsafe { stream.alloc::<u8>(n) }.unwrap();
         let n_i = n as i32;
         let chroma_flag = is_chroma as i32;
-        let mut builder = self.cuda_stream.launch_builder(&self.cuda_fn);
+        let mut builder = stream.launch_builder(cuda_fn);
         builder
             .arg(plane)
-            .arg(&self.strength)
+            .arg(&strength)
             .arg(&n_i)
             .arg(&mut out)
             .arg(&chroma_flag);
         unsafe { builder.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
-        return Arc::new(out);
-    }
+        Arc::new(out)
+    };
+    return GpuFrame {
+        width: f.width,
+        height: f.height,
+        y: run_plane(&f.y, false),
+        u: run_plane(&f.u, true),
+        v: run_plane(&f.v, true),
+        a: f.a.clone(),
+    };
 }
 impl BlankNode for ColorChange {
     fn fps(&mut self) -> Rational {
@@ -85,14 +101,7 @@ impl BlankNode for ColorChange {
         let f = self.input.next_frame()?;
         let t0 = Instant::now();
         let f = self.pool.to_gpu(f);
-        let out = GpuFrame {
-            width: f.width,
-            height: f.height,
-            y: self.run_plane(&f.y, false),
-            u: self.run_plane(&f.u, true),
-            v: self.run_plane(&f.v, true),
-            a: f.a,
-        };
+        let out = color_change(&self.cuda_stream, &self.cuda_fn, self.strength, &f);
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
         return Some(self.pool.to(Frame::Gpu(out), self.output_on));

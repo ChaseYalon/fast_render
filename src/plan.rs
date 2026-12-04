@@ -118,7 +118,7 @@ pub enum Plan {
 }
 
 /// Frame index `seconds` in at `fps`.
-fn frames_at(seconds: usize, fps: Rational) -> u64 {
+pub(crate) fn frames_at(seconds: usize, fps: Rational) -> u64 {
     return seconds as u64 * fps.numerator() as u64 / fps.denominator() as u64;
 }
 
@@ -324,8 +324,9 @@ impl Plan {
             } => Node::Output(Output::new(
                 file,
                 graph(input),
+                input.clone(),
                 *config,
-                kernels.to_nv12.clone(),
+                kernels.clone(),
                 stream.clone(),
                 *expect_on,
             )),

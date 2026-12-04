@@ -15,6 +15,7 @@ use ffmpeg::{
     util::frame::video::Video,
 };
 use ffmpeg_next as ffmpeg;
+use std::collections::VecDeque;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr;
@@ -53,8 +54,12 @@ struct GpuDownload {
     decoded: CudaEvent,
     u: CudaSlice<u8>,
     v: CudaSlice<u8>,
-    held: Option<(CudaEvent, Video)>,
+    /// decoded frames whose copies may still be running, oldest first
+    held: VecDeque<(CudaEvent, Video)>,
 }
+
+/// Decoded frames held back from the decoder before waiting on the oldest copy.
+const MAX_HELD: usize = 16;
 
 struct Decoding {
     ictx: ffmpeg::format::context::Input,
@@ -66,6 +71,8 @@ struct Decoding {
     fps: Rational,
     frames: u64,
     eof: bool,
+    /// frames before this one are decoded but dropped (set by seek)
+    skip_until: u64,
 }
 pub struct Load {
     pub file_path: String,
@@ -399,7 +406,38 @@ impl Load {
             fps,
             frames,
             eof: false,
+            skip_until: 0,
         };
+    }
+
+    /// Moves to source frame `target`: jumps to the keyframe at or before it, then decodes
+    /// forward and drops everything before `target`.
+    pub fn seek(&mut self, target: u64) {
+        if self.state.is_none() {
+            self.state = Some(self.open());
+        }
+        let s = self.state.as_mut().unwrap();
+        // container seek is in microseconds; `..ts` means the last keyframe at or before ts
+        let ts = (target as i128 * 1_000_000 * s.fps.denominator() as i128
+            / s.fps.numerator() as i128) as i64;
+        s.ictx.seek(ts, ..ts).unwrap();
+        s.decoder.flush();
+        s.eof = false;
+        s.skip_until = target;
+    }
+
+    /// The stream this source's frames are copied out on.
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        return &self.stream;
+    }
+
+    /// Which source frame a decoded frame is, from its timestamp.
+    fn index_of(s: &Decoding, f: &Video) -> u64 {
+        let stream = s.ictx.stream(s.idx).unwrap();
+        let tb = stream.time_base();
+        let pts = f.timestamp().unwrap_or(0) - stream.start_time().max(0);
+        return (pts.max(0) as i128 * tb.numerator() as i128 * s.fps.numerator() as i128
+            / (tb.denominator() as i128 * s.fps.denominator() as i128)) as u64;
     }
     pub fn new(
         path: &str,
@@ -443,6 +481,13 @@ impl Load {
         let mut packet = Packet::empty();
         loop {
             if s.decoder.receive_frame(&mut decoded).is_ok() {
+                if s.skip_until > 0 {
+                    if Self::index_of(s, &decoded) < s.skip_until {
+                        // dropping it hands the surface straight back to the decoder
+                        continue;
+                    }
+                    s.skip_until = 0;
+                }
                 let stream = &self.stream;
                 let nv12_on_gpu = decoded.format() == Pixel::CUDA
                     && sw_format(&decoded) == ffi::AVPixelFormat::AV_PIX_FMT_NV12;
@@ -454,7 +499,7 @@ impl Load {
                             decoded: ctx.new_event(None).unwrap(),
                             u: unsafe { stream.alloc::<u8>(0) }.unwrap(),
                             v: unsafe { stream.alloc::<u8>(0) }.unwrap(),
-                            held: None,
+                            held: VecDeque::new(),
                         }
                     });
                 }
@@ -462,8 +507,14 @@ impl Load {
                     let g = self.gpu.as_mut().unwrap();
                     let frame = gpu_frame(&self.cuda_fn, stream, g, &decoded, s.w, s.h);
                     let done = stream.record_event(None).unwrap();
-                    if let Some((prev, _prev_frame)) = g.held.replace((done, decoded)) {
-                        prev.synchronize().unwrap();
+                    // the decoder gets a frame back once its copy is done; only wait if too many pile up
+                    g.held.push_back((done, decoded));
+                    while g.held.front().is_some_and(|(e, _)| e.is_complete()) {
+                        g.held.pop_front();
+                    }
+                    if g.held.len() > MAX_HELD {
+                        let (oldest, _frame) = g.held.pop_front().unwrap();
+                        oldest.synchronize().unwrap();
                     }
                     return Some(Frame::Gpu(frame));
                 }
@@ -543,8 +594,10 @@ impl BlankNode for Load {
         return vec![];
     }
     fn reset(&mut self) {
-        if let Some((done, _held)) = self.gpu.as_mut().and_then(|g| g.held.take()) {
-            done.synchronize().unwrap();
+        if let Some(g) = self.gpu.as_mut() {
+            for (done, _frame) in g.held.drain(..) {
+                done.synchronize().unwrap();
+            }
         }
         self.state = None;
     }

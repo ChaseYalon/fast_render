@@ -43,6 +43,67 @@ impl Pancake {
         };
     }
 }
+/// An all-255 alpha plane of `len` bytes, standing in for inputs without alpha; `cache` keeps it.
+pub(crate) fn opaque_plane<'a>(
+    s: &Arc<CudaStream>,
+    cache: &'a mut Option<CudaSlice<u8>>,
+    len: usize,
+) -> &'a CudaSlice<u8> {
+    if cache.as_ref().is_none_or(|o| o.len() != len) {
+        *cache = Some(s.clone_htod(&vec![255u8; len]).unwrap());
+    }
+    return cache.as_ref().unwrap();
+}
+
+pub(crate) fn pancake(
+    s: &Arc<CudaStream>,
+    cuda_fn: &CudaFunction,
+    opaque: &CudaSlice<u8>,
+    bot: &GpuFrame,
+    top: &GpuFrame,
+) -> GpuFrame {
+    assert!(
+        bot.width == top.width && bot.height == top.height,
+        "pancake inputs must be the same size"
+    );
+    let len = bot.y.len();
+    let a_bot = bot.a.as_deref().unwrap_or(opaque);
+    let a_top = top.a.as_deref().unwrap_or(opaque);
+
+    let mut out_y = unsafe { s.alloc::<u8>(len) }.unwrap();
+    let mut out_u = unsafe { s.alloc::<u8>(bot.u.len()) }.unwrap();
+    let mut out_v = unsafe { s.alloc::<u8>(bot.v.len()) }.unwrap();
+    let mut out_a = unsafe { s.alloc::<u8>(len) }.unwrap();
+
+    let num_pairs = (len / 2) as i32;
+
+    let mut builder = s.launch_builder(cuda_fn);
+    builder
+        .arg(&*bot.y)
+        .arg(&*bot.u)
+        .arg(&*bot.v)
+        .arg(a_bot)
+        .arg(&*top.y)
+        .arg(&*top.u)
+        .arg(&*top.v)
+        .arg(a_top)
+        .arg(&mut out_y)
+        .arg(&mut out_u)
+        .arg(&mut out_v)
+        .arg(&mut out_a)
+        .arg(&num_pairs);
+    unsafe { builder.launch(LaunchConfig::for_num_elems(num_pairs as u32)) }.unwrap();
+
+    return GpuFrame {
+        width: bot.width,
+        height: bot.height,
+        y: Arc::new(out_y),
+        u: Arc::new(out_u),
+        v: Arc::new(out_v),
+        a: Some(Arc::new(out_a)),
+    };
+}
+
 impl BlankNode for Pancake {
     fn reset(&mut self) {
         self.top.reset();
@@ -79,52 +140,8 @@ impl BlankNode for Pancake {
         let t0 = Instant::now();
         let bot = self.pool.to_gpu(bot);
         let top = self.pool.to_gpu(top);
-        assert!(
-            bot.width == top.width && bot.height == top.height,
-            "pancake inputs must be the same size"
-        );
-        let len = bot.y.len();
-        let s = &self.stream;
-
-        if self.opaque.as_ref().is_none_or(|o| o.len() != len) {
-            self.opaque = Some(s.clone_htod(&vec![255u8; len]).unwrap());
-        }
-        let opaque = self.opaque.as_ref().unwrap();
-        let a_bot = bot.a.as_deref().unwrap_or(opaque);
-        let a_top = top.a.as_deref().unwrap_or(opaque);
-
-        let mut out_y = unsafe { s.alloc::<u8>(len) }.unwrap();
-        let mut out_u = unsafe { s.alloc::<u8>(bot.u.len()) }.unwrap();
-        let mut out_v = unsafe { s.alloc::<u8>(bot.v.len()) }.unwrap();
-        let mut out_a = unsafe { s.alloc::<u8>(len) }.unwrap();
-
-        let num_pairs = (len / 2) as i32;
-
-        let mut builder = s.launch_builder(&self.cuda_fn);
-        builder
-            .arg(&*bot.y)
-            .arg(&*bot.u)
-            .arg(&*bot.v)
-            .arg(a_bot)
-            .arg(&*top.y)
-            .arg(&*top.u)
-            .arg(&*top.v)
-            .arg(a_top)
-            .arg(&mut out_y)
-            .arg(&mut out_u)
-            .arg(&mut out_v)
-            .arg(&mut out_a)
-            .arg(&num_pairs);
-        unsafe { builder.launch(LaunchConfig::for_num_elems(num_pairs as u32)) }.unwrap();
-
-        let out = GpuFrame {
-            width: bot.width,
-            height: bot.height,
-            y: Arc::new(out_y),
-            u: Arc::new(out_u),
-            v: Arc::new(out_v),
-            a: Some(Arc::new(out_a)),
-        };
+        let opaque = opaque_plane(&self.stream, &mut self.opaque, bot.y.len());
+        let out = pancake(&self.stream, &self.cuda_fn, opaque, &bot, &top);
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
         return Some(self.pool.to(Frame::Gpu(out), self.output_on));
