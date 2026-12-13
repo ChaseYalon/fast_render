@@ -10,13 +10,9 @@ use crate::plan::Plan;
 
 pub struct Rule {
     name: String,
-    /// Returns None if the rule doesn't apply at this node. Otherwise returns the whole new
-    /// section to plug in where it was: the replacement node and everything upstream of it.
     apply: fn(&Plan) -> Option<Arc<Plan>>,
 }
 impl Rule {
-    /// budget is in microseconds. Returns the rewritten plan (the input is left untouched)
-    /// and the number of times the optimization was applied.
     pub fn execute(&self, plan: &Arc<Plan>, budget: u64) -> (Arc<Plan>, u64) {
         let deadline = Instant::now() + Duration::from_micros(budget);
         let mut optimization_count = 0;

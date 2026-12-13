@@ -44,28 +44,15 @@ impl SaturationChange {
         };
     }
 
-}
-
-pub(crate) fn saturation_change(
-    stream: &Arc<CudaStream>,
-    cuda_fn: &CudaFunction,
-    factor: f32,
-    f: &GpuFrame,
-) -> GpuFrame {
-    let run_plane = |plane: &CudaSlice<u8>| {
+    fn run_plane(&self, plane: &CudaSlice<u8>) -> Arc<CudaSlice<u8>> {
         let n = plane.len();
-        let mut out = unsafe { stream.alloc::<u8>(n) }.unwrap();
+        let mut out = unsafe { self.cuda_stream.alloc::<u8>(n) }.unwrap();
         let n_i = n as i32;
-        let mut builder = stream.launch_builder(cuda_fn);
-        builder.arg(plane).arg(&factor).arg(&n_i).arg(&mut out);
+        let mut builder = self.cuda_stream.launch_builder(&self.cuda_fn);
+        builder.arg(plane).arg(&self.factor).arg(&n_i).arg(&mut out);
         unsafe { builder.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
-        Arc::new(out)
-    };
-    return GpuFrame {
-        u: run_plane(&f.u),
-        v: run_plane(&f.v),
-        ..f.clone()
-    };
+        return Arc::new(out);
+    }
 }
 
 impl BlankNode for SaturationChange {
@@ -86,17 +73,18 @@ impl BlankNode for SaturationChange {
         self.factor.to_bits().hash(&mut h);
         self.hash = h.finish();
     }
-    fn reset(&mut self) {
-        self.input.reset();
-    }
-    fn next_frame(&mut self) -> Option<Frame> {
-        let f = self.input.next_frame()?;
+    fn frame(&mut self, k: u64) -> Frame {
+        let f = self.input.frame(k);
         let t0 = Instant::now();
         let f = self.pool.to_gpu(f);
-        let out = saturation_change(&self.cuda_stream, &self.cuda_fn, self.factor, &f);
+        let out = GpuFrame {
+            u: self.run_plane(&f.u),
+            v: self.run_plane(&f.v),
+            ..f
+        };
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
-        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
+        return self.pool.to(Frame::Gpu(out), self.output_on);
     }
     fn time(&self) -> Timings {
         return self.time.clone();

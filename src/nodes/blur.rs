@@ -17,89 +17,14 @@ pub struct Blur {
     stream: Arc<CudaStream>,
     hash: HashOutput,
     pub(crate) sigma: f32,
-    weights: BlurWeights,
+    luma_weights: CudaSlice<f32>,
+    luma_radius: i32,
+    chroma_weights: CudaSlice<f32>,
+    chroma_radius: i32,
     pool: PinnedPool,
     output_on: Processor,
+    scratch: [Option<CudaSlice<u8>>; 4],
     time: Timings,
-}
-
-/// The gaussian kernels for one sigma, on the GPU.
-pub(crate) struct BlurWeights {
-    luma: CudaSlice<f32>,
-    luma_radius: i32,
-    chroma: CudaSlice<f32>,
-    chroma_radius: i32,
-}
-
-impl BlurWeights {
-    pub(crate) fn new(stream: &Arc<CudaStream>, sigma: f32) -> BlurWeights {
-        assert!(sigma > 0.0, "sigma must be positive");
-        let (luma, luma_radius) = gaussian(sigma);
-        // chroma is half as wide, so the horizontal blur uses half the sigma
-        let (chroma, chroma_radius) = gaussian(sigma / 2.0);
-        return BlurWeights {
-            luma: stream.clone_htod(&luma).unwrap(),
-            luma_radius,
-            chroma: stream.clone_htod(&chroma).unwrap(),
-            chroma_radius,
-        };
-    }
-}
-
-pub(crate) fn blur(
-    s: &Arc<CudaStream>,
-    cuda_fn: &CudaFunction,
-    weights: &BlurWeights,
-    f: &GpuFrame,
-) -> GpuFrame {
-    let run_plane = |plane: &CudaSlice<u8>, w: i32, h: i32, chroma: bool| {
-        let len = plane.len();
-        let mut temp = unsafe { s.alloc::<u8>(len) }.unwrap();
-        let mut out = unsafe { s.alloc::<u8>(len) }.unwrap();
-        let (h_weights, h_radius) = if chroma {
-            (&weights.chroma, weights.chroma_radius)
-        } else {
-            (&weights.luma, weights.luma_radius)
-        };
-        let (v_weights, v_radius) = (&weights.luma, weights.luma_radius);
-        let cfg = LaunchConfig::for_num_elems(len as u32);
-        let horizontal = 1i32;
-        let vertical = 0i32;
-
-        let mut builder = s.launch_builder(cuda_fn);
-        builder
-            .arg(plane)
-            .arg(&mut temp)
-            .arg(h_weights)
-            .arg(&w)
-            .arg(&h)
-            .arg(&h_radius)
-            .arg(&horizontal);
-        unsafe { builder.launch(cfg) }.unwrap();
-
-        let mut builder = s.launch_builder(cuda_fn);
-        builder
-            .arg(&temp)
-            .arg(&mut out)
-            .arg(v_weights)
-            .arg(&w)
-            .arg(&h)
-            .arg(&v_radius)
-            .arg(&vertical);
-        unsafe { builder.launch(cfg) }.unwrap();
-
-        Arc::new(out)
-    };
-    let w = f.width as i32;
-    let h = f.height as i32;
-    return GpuFrame {
-        width: f.width,
-        height: f.height,
-        y: run_plane(&f.y, w, h, false),
-        u: run_plane(&f.u, w / 2, h, true),
-        v: run_plane(&f.v, w / 2, h, true),
-        a: f.a.as_ref().map(|a| run_plane(a, w, h, false)),
-    };
 }
 
 fn gaussian(sigma: f32) -> (Vec<f32>, i32) {
@@ -122,24 +47,81 @@ impl Blur {
         stream: Arc<CudaStream>,
         output_on: Processor,
     ) -> Blur {
+        assert!(sigma > 0.0, "sigma must be positive");
+        let (luma, luma_radius) = gaussian(sigma);
+        // chroma is half as wide, so the horizontal blur uses half the sigma
+        let (chroma, chroma_radius) = gaussian(sigma / 2.0);
+        let luma_weights = stream.clone_htod(&luma).unwrap();
+        let chroma_weights = stream.clone_htod(&chroma).unwrap();
         return Blur {
             input: Box::new(input),
             cuda_fn,
             pool: PinnedPool::new(stream.clone()),
-            weights: BlurWeights::new(&stream, sigma),
             stream,
             hash: 0,
             sigma,
+            luma_weights,
+            luma_radius,
+            chroma_weights,
+            chroma_radius,
             output_on,
+            scratch: [None, None, None, None],
             time: Timings(0, 0),
         };
+    }
+
+    fn run_plane(
+        &mut self,
+        slot: usize,
+        plane: &CudaSlice<u8>,
+        w: i32,
+        h: i32,
+        chroma: bool,
+    ) -> Arc<CudaSlice<u8>> {
+        let s = &self.stream;
+        let len = plane.len();
+        if self.scratch[slot].as_ref().is_none_or(|t| t.len() != len) {
+            self.scratch[slot] = Some(unsafe { s.alloc::<u8>(len) }.unwrap());
+        }
+        let temp = self.scratch[slot].as_mut().unwrap();
+        let mut out = unsafe { s.alloc::<u8>(len) }.unwrap();
+        let (h_weights, h_radius) = if chroma {
+            (&self.chroma_weights, self.chroma_radius)
+        } else {
+            (&self.luma_weights, self.luma_radius)
+        };
+        let (v_weights, v_radius) = (&self.luma_weights, self.luma_radius);
+        let cfg = LaunchConfig::for_num_elems(len as u32);
+        let horizontal = 1i32;
+        let vertical = 0i32;
+
+        let mut builder = s.launch_builder(&self.cuda_fn);
+        builder
+            .arg(plane)
+            .arg(&mut *temp)
+            .arg(h_weights)
+            .arg(&w)
+            .arg(&h)
+            .arg(&h_radius)
+            .arg(&horizontal);
+        unsafe { builder.launch(cfg) }.unwrap();
+
+        let mut builder = s.launch_builder(&self.cuda_fn);
+        builder
+            .arg(&*temp)
+            .arg(&mut out)
+            .arg(v_weights)
+            .arg(&w)
+            .arg(&h)
+            .arg(&v_radius)
+            .arg(&vertical);
+        unsafe { builder.launch(cfg) }.unwrap();
+
+        return Arc::new(out);
     }
 }
 
 impl BlankNode for Blur {
-    fn reset(&mut self) {
-        self.input.reset();
-    }
     fn fps(&mut self) -> ffmpeg_next::Rational {
         return self.input.fps();
     }
@@ -157,14 +139,23 @@ impl BlankNode for Blur {
         self.cuda_fn.const_size_bytes().unwrap().hash(&mut h);
         self.hash = h.finish();
     }
-    fn next_frame(&mut self) -> Option<Frame> {
-        let f = self.input.next_frame()?;
+    fn frame(&mut self, k: u64) -> Frame {
+        let f = self.input.frame(k);
         let t0 = Instant::now();
         let f = self.pool.to_gpu(f);
-        let out = blur(&self.stream, &self.cuda_fn, &self.weights, &f);
+        let w = f.width as i32;
+        let h = f.height as i32;
+        let out = GpuFrame {
+            width: f.width,
+            height: f.height,
+            y: self.run_plane(0, &f.y, w, h, false),
+            u: self.run_plane(1, &f.u, w / 2, h, true),
+            v: self.run_plane(2, &f.v, w / 2, h, true),
+            a: f.a.as_ref().map(|a| self.run_plane(3, a, w, h, false)),
+        };
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
-        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
+        return self.pool.to(Frame::Gpu(out), self.output_on);
     }
     fn time(&self) -> Timings {
         return self.time.clone();

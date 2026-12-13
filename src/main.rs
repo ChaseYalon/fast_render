@@ -8,7 +8,7 @@ mod project;
 mod tuner;
 use crate::fuzzer::Fuzzer;
 use crate::interpreter::GraphBuilder;
-use crate::nodes::{BlankNode, Node};
+use crate::nodes::Node;
 use crate::optimizer::Optimizer;
 use cudarc::driver::{CudaContext, CudaFunction};
 use cudarc::nvrtc;
@@ -118,8 +118,8 @@ fn main() {
     #[cfg(feature = "instrument")]
     println!("[LOG] Instrumentation enabled");
     let cuda_ctx = CudaContext::new(0).unwrap();
-    // every buffer that crosses streams is ordered by hand (see Output::run), so cudarc's
-    // per-use event tracking is pure overhead; it only applies to buffers made after this
+    // the whole graph runs on one stream, so cudarc's per-use event tracking is pure overhead;
+    // it only applies to buffers made after this
     unsafe { cuda_ctx.disable_event_tracking() };
     let kernels = Kernels::new(&cuda_ctx);
     let args: Vec<String> = env::args().collect();
@@ -166,7 +166,6 @@ fn main() {
                     #[cfg(feature = "instrument")]
                     print_times("cold run", &mut o, end - start);
                     cold_times.push(end - start);
-                    o.reset(); // the first run consumed every frame; rewind the graph
 
                     let start = SystemTime::now()
                         .duration_since(UNIX_EPOCH)

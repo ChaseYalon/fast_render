@@ -87,7 +87,14 @@ pub struct Load {
     // host buffers page-locked with cuMemHostRegister, so downloads into them are real DMA
     registered: Vec<usize>,
     time: Timings,
+    /// the frame `decode` returns next
+    next: u64,
+    /// the last frame decoded, and its index
+    last: Option<(u64, Frame)>,
 }
+
+/// How far ahead a requested frame must be before seeking beats decoding forward to it.
+const SEEK_AFTER: u64 = 60;
 /// Copies `rows` rows of `row_len` bytes from a frame plane, dropping stride padding.
 fn copy_plane(
     planes: &mut Recycler,
@@ -412,7 +419,7 @@ impl Load {
 
     /// Moves to source frame `target`: jumps to the keyframe at or before it, then decodes
     /// forward and drops everything before `target`.
-    pub fn seek(&mut self, target: u64) {
+    fn seek(&mut self, target: u64) {
         if self.state.is_none() {
             self.state = Some(self.open());
         }
@@ -424,11 +431,6 @@ impl Load {
         s.decoder.flush();
         s.eof = false;
         s.skip_until = target;
-    }
-
-    /// The stream this source's frames are copied out on.
-    pub fn stream(&self) -> &Arc<CudaStream> {
-        return &self.stream;
     }
 
     /// Which source frame a decoded frame is, from its timestamp.
@@ -457,6 +459,8 @@ impl Load {
             gpu: None,
             registered: vec![],
             time: Timings(0, 0),
+            next: 0,
+            last: None,
         };
     }
 }
@@ -580,26 +584,36 @@ impl BlankNode for Load {
         self.fps();
         return self.state.as_ref().unwrap().frames;
     }
-    fn next_frame(&mut self) -> Option<Frame> {
+    /// Decodes forward to frame `k`, or seeks first if it is behind or far ahead. Asking for the
+    /// same frame again gives it again, and past the end of the file the last frame repeats.
+    fn frame(&mut self, k: u64) -> Frame {
+        if let Some((i, f)) = &self.last {
+            if *i == k {
+                return f.clone();
+            }
+        }
         let t0 = Instant::now();
-        let f = self.decode().map(|f| self.pool.to(f, self.output_on));
+        if k < self.next || k > self.next + SEEK_AFTER {
+            self.seek(k);
+            self.next = k;
+        }
+        while self.next <= k {
+            let Some(f) = self.decode() else {
+                break;
+            };
+            let f = self.pool.to(f, self.output_on);
+            self.last = Some((self.next, f));
+            self.next += 1;
+        }
         self.time.0 += t0.elapsed().as_micros() as u64;
-        self.time.1 += f.is_some() as u32;
-        return f;
+        self.time.1 += 1;
+        return self.last.as_ref().expect("a source with no frames").1.clone();
     }
     fn time(&self) -> Timings {
         return self.time.clone();
     }
     fn previous_nodes(&self) -> Vec<&Node> {
         return vec![];
-    }
-    fn reset(&mut self) {
-        if let Some(g) = self.gpu.as_mut() {
-            for (done, _frame) in g.held.drain(..) {
-                done.synchronize().unwrap();
-            }
-        }
-        self.state = None;
     }
     fn node_hash(&mut self) {
         let mut h = DefaultHasher::new();

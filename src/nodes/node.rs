@@ -176,8 +176,8 @@ impl PinnedPool {
 ///total time (µs), number of frames
 pub struct Timings(pub u64, pub u32);
 pub trait BlankNode {
-    fn next_frame(&mut self) -> Option<Frame>;
-    fn reset(&mut self);
+    /// Frame `k` of this node's output.
+    fn frame(&mut self, k: u64) -> Frame;
     fn node_hash(&mut self);
     fn get_hash(&self) -> HashOutput;
     fn fps(&mut self) -> Rational;
@@ -203,38 +203,21 @@ pub enum Node {
     Transition(Transition),
 }
 impl BlankNode for Node {
-    fn next_frame(&mut self) -> Option<Frame> {
+    fn frame(&mut self, k: u64) -> Frame {
         return match self {
-            Self::Load(l) => l.next_frame(),
-            Self::Output(o) => o.next_frame(),
-            Self::Concat(c) => c.next_frame(),
-            Self::ColorChange(d) => d.next_frame(),
-            Self::Trim(t) => t.next_frame(),
-            Self::Transform(t) => t.next_frame(),
-            Self::Crop(c) => c.next_frame(),
-            Self::Pancake(p) => p.next_frame(),
-            Self::Blur(b) => b.next_frame(),
-            Self::SaturationChange(s) => s.next_frame(),
-            Self::Split(s) => s.next_frame(),
-            Self::FpsChange(f) => f.next_frame(),
-            Self::Transition(t) => t.next_frame(),
-        };
-    }
-    fn reset(&mut self) {
-        match self {
-            Self::Load(l) => l.reset(),
-            Self::Output(o) => o.reset(),
-            Self::Concat(c) => c.reset(),
-            Self::ColorChange(d) => d.reset(),
-            Self::Trim(t) => t.reset(),
-            Self::Transform(t) => t.reset(),
-            Self::Crop(c) => c.reset(),
-            Self::Pancake(p) => p.reset(),
-            Self::Blur(b) => b.reset(),
-            Self::SaturationChange(s) => s.reset(),
-            Self::Split(s) => s.reset(),
-            Self::FpsChange(f) => f.reset(),
-            Self::Transition(t) => t.reset(),
+            Self::Load(l) => l.frame(k),
+            Self::Output(o) => o.frame(k),
+            Self::Concat(c) => c.frame(k),
+            Self::ColorChange(d) => d.frame(k),
+            Self::Trim(t) => t.frame(k),
+            Self::Transform(t) => t.frame(k),
+            Self::Crop(c) => c.frame(k),
+            Self::Pancake(p) => p.frame(k),
+            Self::Blur(b) => b.frame(k),
+            Self::SaturationChange(s) => s.frame(k),
+            Self::Split(s) => s.frame(k),
+            Self::FpsChange(f) => f.frame(k),
+            Self::Transition(t) => t.frame(k),
         };
     }
     fn node_hash(&mut self) {

@@ -93,66 +93,7 @@ impl Transform {
     }
 }
 
-pub(crate) fn transform(
-    s: &Arc<CudaStream>,
-    cuda_fn: &CudaFunction,
-    c: &TransformConfig,
-    f: &GpuFrame,
-) -> GpuFrame {
-    let in_a = f.a.as_deref().unwrap_or(&f.y);
-    let has_alpha = f.a.is_some() as i32;
-
-    let mut out_y = s.alloc_zeros::<u8>(f.y.len()).unwrap();
-    let mut out_u = s.alloc_zeros::<u8>(f.u.len()).unwrap();
-    let mut out_v = s.alloc_zeros::<u8>(f.v.len()).unwrap();
-    let mut out_a = s.alloc_zeros::<u8>(f.y.len()).unwrap();
-
-    let width = f.width as i32;
-    let height = f.height as i32;
-
-    let mut builder = s.launch_builder(cuda_fn);
-    builder
-        .arg(&*f.y)
-        .arg(&*f.u)
-        .arg(&*f.v)
-        .arg(in_a)
-        .arg(&mut out_y)
-        .arg(&mut out_u)
-        .arg(&mut out_v)
-        .arg(&mut out_a)
-        .arg(&width)
-        .arg(&height)
-        .arg(&has_alpha)
-        .arg(&c.trans_x)
-        .arg(&c.trans_y)
-        .arg(&c.rot_x)
-        .arg(&c.rot_y)
-        .arg(&c.deg_of_rot)
-        .arg(&c.scale_x)
-        .arg(&c.scale_y)
-        .arg(&c.scale_factor);
-
-    let cfg = LaunchConfig {
-        grid_dim: ((f.width / 2 + 15) / 16, (f.height + 15) / 16, 1),
-        block_dim: (16, 16, 1),
-        shared_mem_bytes: 0,
-    };
-    unsafe { builder.launch(cfg) }.unwrap();
-
-    return GpuFrame {
-        width: f.width,
-        height: f.height,
-        y: Arc::new(out_y),
-        u: Arc::new(out_u),
-        v: Arc::new(out_v),
-        a: Some(Arc::new(out_a)),
-    };
-}
-
 impl BlankNode for Transform {
-    fn reset(&mut self) {
-        self.input.reset();
-    }
     fn get_hash(&self) -> HashOutput {
         return self.hash;
     }
@@ -170,14 +111,64 @@ impl BlankNode for Transform {
     fn frame_count(&mut self) -> u64 {
         return self.input.frame_count();
     }
-    fn next_frame(&mut self) -> Option<Frame> {
-        let f = self.input.next_frame()?;
+    fn frame(&mut self, k: u64) -> Frame {
+        let f = self.input.frame(k);
         let t0 = Instant::now();
         let f = self.pool.to_gpu(f);
-        let out = transform(&self.cuda_stream, &self.cuda_fn, &self.config, &f);
+        let s = &self.cuda_stream;
+
+        let in_a = f.a.as_deref().unwrap_or(&f.y);
+        let has_alpha = f.a.is_some() as i32;
+
+        let mut out_y = s.alloc_zeros::<u8>(f.y.len()).unwrap();
+        let mut out_u = s.alloc_zeros::<u8>(f.u.len()).unwrap();
+        let mut out_v = s.alloc_zeros::<u8>(f.v.len()).unwrap();
+        let mut out_a = s.alloc_zeros::<u8>(f.y.len()).unwrap();
+
+        let width = f.width as i32;
+        let height = f.height as i32;
+        let c = &self.config;
+
+        let mut builder = s.launch_builder(&self.cuda_fn);
+        builder
+            .arg(&*f.y)
+            .arg(&*f.u)
+            .arg(&*f.v)
+            .arg(in_a)
+            .arg(&mut out_y)
+            .arg(&mut out_u)
+            .arg(&mut out_v)
+            .arg(&mut out_a)
+            .arg(&width)
+            .arg(&height)
+            .arg(&has_alpha)
+            .arg(&c.trans_x)
+            .arg(&c.trans_y)
+            .arg(&c.rot_x)
+            .arg(&c.rot_y)
+            .arg(&c.deg_of_rot)
+            .arg(&c.scale_x)
+            .arg(&c.scale_y)
+            .arg(&c.scale_factor);
+
+        let cfg = LaunchConfig {
+            grid_dim: ((f.width / 2 + 15) / 16, (f.height + 15) / 16, 1),
+            block_dim: (16, 16, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { builder.launch(cfg) }.unwrap();
+
+        let out = GpuFrame {
+            width: f.width,
+            height: f.height,
+            y: Arc::new(out_y),
+            u: Arc::new(out_u),
+            v: Arc::new(out_v),
+            a: Some(Arc::new(out_a)),
+        };
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
-        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
+        return self.pool.to(Frame::Gpu(out), self.output_on);
     }
     fn time(&self) -> Timings {
         return self.time.clone();

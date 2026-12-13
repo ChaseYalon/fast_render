@@ -12,12 +12,6 @@ pub struct FpsChange {
     pub(crate) input: Box<Node>,
     pub(crate) target: Rational,
     hash: HashOutput,
-    // index of the next frame to produce
-    out_index: u64,
-    // number of input frames read so far
-    in_read: u64,
-    // the most recently read input frame
-    current: Option<Frame>,
     pool: PinnedPool,
     output_on: Processor,
     time: Timings,
@@ -38,9 +32,6 @@ impl FpsChange {
             input: Box::new(input),
             target,
             hash: 0,
-            out_index: 0,
-            in_read: 0,
-            current: None,
             pool: PinnedPool::new(stream),
             output_on,
             time: Timings(0, 0),
@@ -72,31 +63,15 @@ impl BlankNode for FpsChange {
         self.target.denominator().hash(&mut h);
         self.hash = h.finish();
     }
-    fn reset(&mut self) {
-        self.input.reset();
-        self.out_index = 0;
-        self.in_read = 0;
-        self.current = None;
-    }
-    fn next_frame(&mut self) -> Option<Frame> {
-        let t0 = Instant::now();
-        let mut input_us = 0;
+    fn frame(&mut self, k: u64) -> Frame {
         let src = self.input.fps();
-        // output frame n happens at n / target seconds, which is input frame floor(n * src / target)
-        let wanted =
-            self.out_index as u128 * src.numerator() as u128 * self.target.denominator() as u128
-                / (src.denominator() as u128 * self.target.numerator() as u128);
-        // reading past frames without keeping them is what drops frames
-        while (self.in_read as u128) <= wanted {
-            let t1 = Instant::now();
-            let f = self.input.next_frame();
-            input_us += t1.elapsed().as_micros() as u64;
-            self.current = Some(self.pool.to(f?, self.output_on));
-            self.in_read += 1;
-        }
-        self.out_index += 1;
-        let out = self.current.clone();
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
+        // output frame k happens at k / target seconds, which is input frame floor(k * src / target)
+        let wanted = k as u128 * src.numerator() as u128 * self.target.denominator() as u128
+            / (src.denominator() as u128 * self.target.numerator() as u128);
+        let f = self.input.frame(wanted as u64);
+        let t0 = Instant::now();
+        let out = self.pool.to(f, self.output_on);
+        self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
         return out;
     }

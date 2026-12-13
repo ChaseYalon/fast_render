@@ -11,7 +11,6 @@ pub struct Trim {
     pub(crate) start_time: usize, //seconds
     pub(crate) end_time: usize,   //seconds
     hash: HashOutput,
-    frame_at: usize,
     pool: PinnedPool,
     output_on: Processor,
     time: Timings,
@@ -32,7 +31,6 @@ impl Trim {
             start_time,
             end_time,
             hash: 0,
-            frame_at: 0,
             pool: PinnedPool::new(stream),
             output_on,
             time: Timings(0, 0),
@@ -64,33 +62,15 @@ impl BlankNode for Trim {
             .min(at(self.end_time))
             .saturating_sub(at(self.start_time));
     }
-    fn reset(&mut self) {
-        self.input.reset();
-        self.frame_at = 0;
-    }
-    fn next_frame(&mut self) -> Option<Frame> {
+    fn frame(&mut self, k: u64) -> Frame {
+        let fps = self.fps();
+        let start = self.start_time as u64 * fps.numerator() as u64 / fps.denominator() as u64;
+        let f = self.input.frame(k + start);
         let t0 = Instant::now();
-        let mut input_us = 0;
-        let start_target_frame =
-            self.start_time * self.fps().numerator() as usize / self.fps().denominator() as usize;
-        let end_target_frame =
-            self.end_time * self.fps().numerator() as usize / self.fps().denominator() as usize;
-        // end is exclusive: the frame at end_time is not included
-        if self.frame_at >= end_target_frame {
-            return None;
-        }
-        let t1 = Instant::now();
-        while self.frame_at < start_target_frame {
-            self.frame_at += 1;
-            self.input.next_frame();
-        }
-        self.frame_at += 1;
-        // if the input ends before end_time, this is None and the trim ends with it
-        let f = self.input.next_frame();
-        input_us += t1.elapsed().as_micros() as u64;
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
-        self.time.1 += f.is_some() as u32;
-        return f.map(|f| self.pool.to(f, self.output_on));
+        let out = self.pool.to(f, self.output_on);
+        self.time.0 += t0.elapsed().as_micros() as u64;
+        self.time.1 += 1;
+        return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();

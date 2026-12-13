@@ -10,7 +10,6 @@ use ffmpeg_next::Rational;
 pub struct Concat {
     pub(crate) input_nodes: Vec<Node>,
     hash: HashOutput,
-    current: usize,
     pool: PinnedPool,
     output_on: Processor,
     time: Timings,
@@ -20,7 +19,6 @@ impl Concat {
         return Concat {
             input_nodes: inputs,
             hash: 0,
-            current: 0,
             pool: PinnedPool::new(stream),
             output_on,
             time: Timings(0, 0),
@@ -43,35 +41,29 @@ impl BlankNode for Concat {
     fn frame_count(&mut self) -> u64 {
         return self.input_nodes.iter_mut().map(|n| n.frame_count()).sum();
     }
-    fn next_frame(&mut self) -> Option<Frame> {
-        let t0 = Instant::now();
-        let mut input_us = 0;
-        let mut out = None;
-        while self.current < self.input_nodes.len() {
-            let t1 = Instant::now();
-            let f = self.input_nodes[self.current].next_frame();
-            input_us += t1.elapsed().as_micros() as u64;
-            if f.is_some() {
-                out = f;
+    fn frame(&mut self, k: u64) -> Frame {
+        let mut k = k;
+        let mut i = 0;
+        loop {
+            let len = self.input_nodes[i].frame_count();
+            if k < len {
                 break;
             }
-            self.current += 1;
+            k -= len;
+            i += 1;
         }
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
-        self.time.1 += out.is_some() as u32;
-        return out.map(|f| self.pool.to(f, self.output_on));
+        let f = self.input_nodes[i].frame(k);
+        let t0 = Instant::now();
+        let out = self.pool.to(f, self.output_on);
+        self.time.0 += t0.elapsed().as_micros() as u64;
+        self.time.1 += 1;
+        return out;
     }
     fn time(&self) -> Timings {
         return self.time.clone();
     }
     fn previous_nodes(&self) -> Vec<&Node> {
         return self.input_nodes.iter().collect();
-    }
-    fn reset(&mut self) {
-        self.current = 0;
-        for n in self.input_nodes.iter_mut() {
-            n.reset();
-        }
     }
     fn node_hash(&mut self) {
         let mut h = DefaultHasher::new();

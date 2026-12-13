@@ -15,7 +15,6 @@ pub struct ColorChange {
     cuda_fn: CudaFunction,
     cuda_stream: Arc<CudaStream>,
     hash: HashOutput,
-    frame_number: usize,
     pub(crate) strength: f32,
     pool: PinnedPool,
     output_on: Processor,
@@ -34,7 +33,6 @@ impl ColorChange {
             input: Box::new(input),
             cuda_fn,
             hash: 0,
-            frame_number: 0,
             pool: PinnedPool::new(cuda_stream.clone()),
             cuda_stream,
             strength,
@@ -43,37 +41,21 @@ impl ColorChange {
         };
     }
 
-}
-
-pub(crate) fn color_change(
-    stream: &Arc<CudaStream>,
-    cuda_fn: &CudaFunction,
-    strength: f32,
-    f: &GpuFrame,
-) -> GpuFrame {
-    let run_plane = |plane: &CudaSlice<u8>, is_chroma: bool| {
+    fn run_plane(&self, plane: &CudaSlice<u8>, is_chroma: bool) -> Arc<CudaSlice<u8>> {
         let n = plane.len();
-        let mut out = unsafe { stream.alloc::<u8>(n) }.unwrap();
+        let mut out = unsafe { self.cuda_stream.alloc::<u8>(n) }.unwrap();
         let n_i = n as i32;
         let chroma_flag = is_chroma as i32;
-        let mut builder = stream.launch_builder(cuda_fn);
+        let mut builder = self.cuda_stream.launch_builder(&self.cuda_fn);
         builder
             .arg(plane)
-            .arg(&strength)
+            .arg(&self.strength)
             .arg(&n_i)
             .arg(&mut out)
             .arg(&chroma_flag);
         unsafe { builder.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
-        Arc::new(out)
-    };
-    return GpuFrame {
-        width: f.width,
-        height: f.height,
-        y: run_plane(&f.y, false),
-        u: run_plane(&f.u, true),
-        v: run_plane(&f.v, true),
-        a: f.a.clone(),
-    };
+        return Arc::new(out);
+    }
 }
 impl BlankNode for ColorChange {
     fn fps(&mut self) -> Rational {
@@ -93,18 +75,21 @@ impl BlankNode for ColorChange {
         self.strength.to_bits().hash(&mut h);
         self.hash = h.finish();
     }
-    fn reset(&mut self) {
-        self.input.reset();
-        self.frame_number = 0;
-    }
-    fn next_frame(&mut self) -> Option<Frame> {
-        let f = self.input.next_frame()?;
+    fn frame(&mut self, k: u64) -> Frame {
+        let f = self.input.frame(k);
         let t0 = Instant::now();
         let f = self.pool.to_gpu(f);
-        let out = color_change(&self.cuda_stream, &self.cuda_fn, self.strength, &f);
+        let out = GpuFrame {
+            width: f.width,
+            height: f.height,
+            y: self.run_plane(&f.y, false),
+            u: self.run_plane(&f.u, true),
+            v: self.run_plane(&f.v, true),
+            a: f.a,
+        };
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
-        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
+        return self.pool.to(Frame::Gpu(out), self.output_on);
     }
     fn time(&self) -> Timings {
         return self.time.clone();

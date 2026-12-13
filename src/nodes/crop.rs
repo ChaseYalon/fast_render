@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
 use crate::nodes::{
     BlankNode, Frame, GpuFrame, HashOutput, Node, PinnedPool, Processor, node::Timings,
@@ -17,6 +17,7 @@ pub struct Crop {
     pub(crate) input: Box<Node>,
     cuda_fn: CudaFunction,
     cuda_stream: Arc<CudaStream>,
+    no_alpha: CudaSlice<u8>,
     hash: HashOutput,
     pool: PinnedPool,
     output_on: Processor,
@@ -45,6 +46,7 @@ impl Crop {
             right_y,
             input: Box::new(input),
             cuda_fn,
+            no_alpha: cuda_stream.alloc_zeros::<u8>(1).unwrap(),
             pool: PinnedPool::new(cuda_stream.clone()),
             cuda_stream,
             hash: 0,
@@ -54,48 +56,7 @@ impl Crop {
     }
 }
 
-/// `window` is (left_x, left_y, right_x, right_y).
-pub(crate) fn crop(
-    stream: &Arc<CudaStream>,
-    cuda_fn: &CudaFunction,
-    window: (usize, usize, usize, usize),
-    f: &GpuFrame,
-) -> GpuFrame {
-    let n = (f.width * f.height) as usize;
-    // the kernel only reads in_a when has_alpha is set, so luma stands in when there's none
-    let in_a = f.a.as_deref().unwrap_or(&f.y);
-    let has_alpha = f.a.is_some() as i32;
-    let mut out_a = unsafe { stream.alloc::<u8>(n) }.unwrap();
-
-    let width = f.width as i32;
-    let height = f.height as i32;
-    let clamp = |v: usize| v.min(i32::MAX as usize) as i32;
-    let (left_x, left_y) = (clamp(window.0), clamp(window.1));
-    let (right_x, right_y) = (clamp(window.2), clamp(window.3));
-
-    let mut builder = stream.launch_builder(cuda_fn);
-    builder
-        .arg(in_a)
-        .arg(&has_alpha)
-        .arg(&mut out_a)
-        .arg(&width)
-        .arg(&height)
-        .arg(&left_x)
-        .arg(&left_y)
-        .arg(&right_x)
-        .arg(&right_y);
-    unsafe { builder.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
-
-    return GpuFrame {
-        a: Some(Arc::new(out_a)),
-        ..f.clone()
-    };
-}
-
 impl BlankNode for Crop {
-    fn reset(&mut self) {
-        self.input.reset();
-    }
     fn fps(&mut self) -> ffmpeg_next::Rational {
         return self.input.fps();
     }
@@ -115,15 +76,42 @@ impl BlankNode for Crop {
     fn get_hash(&self) -> HashOutput {
         return self.hash;
     }
-    fn next_frame(&mut self) -> Option<Frame> {
-        let f = self.input.next_frame()?;
+    fn frame(&mut self, k: u64) -> Frame {
+        let f = self.input.frame(k);
         let t0 = Instant::now();
         let f = self.pool.to_gpu(f);
-        let window = (self.left_x, self.left_y, self.right_x, self.right_y);
-        let out = crop(&self.cuda_stream, &self.cuda_fn, window, &f);
+
+        let n = (f.width * f.height) as usize;
+        let in_a = f.a.as_deref().unwrap_or(&self.no_alpha);
+        let has_alpha = f.a.is_some() as i32;
+        let mut out_a = unsafe { self.cuda_stream.alloc::<u8>(n) }.unwrap();
+
+        let width = f.width as i32;
+        let height = f.height as i32;
+        let clamp = |v: usize| v.min(i32::MAX as usize) as i32;
+        let (left_x, left_y) = (clamp(self.left_x), clamp(self.left_y));
+        let (right_x, right_y) = (clamp(self.right_x), clamp(self.right_y));
+
+        let mut builder = self.cuda_stream.launch_builder(&self.cuda_fn);
+        builder
+            .arg(in_a)
+            .arg(&has_alpha)
+            .arg(&mut out_a)
+            .arg(&width)
+            .arg(&height)
+            .arg(&left_x)
+            .arg(&left_y)
+            .arg(&right_x)
+            .arg(&right_y);
+        unsafe { builder.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
+
+        let out = GpuFrame {
+            a: Some(Arc::new(out_a)),
+            ..f
+        };
         self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
-        return Some(self.pool.to(Frame::Gpu(out), self.output_on));
+        return self.pool.to(Frame::Gpu(out), self.output_on);
     }
     fn time(&self) -> Timings {
         return self.time.clone();

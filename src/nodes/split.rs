@@ -83,16 +83,12 @@ impl Split {
 }
 
 impl BlankNode for Split {
-    fn next_frame(&mut self) -> Option<Frame> {
-        if self.side == Side::First && self.at_seconds == 0 {
-            return None;
-        }
-        return self.trim().next_frame();
-    }
-    fn reset(&mut self) {
-        if let Some(trim) = self.trim.as_mut() {
-            trim.reset();
-        }
+    fn frame(&mut self, k: u64) -> Frame {
+        assert!(
+            !(self.side == Side::First && self.at_seconds == 0),
+            "a split at 0 has no first half"
+        );
+        return self.trim().frame(k);
     }
     fn node_hash(&mut self) {
         let trim = self.trim();
