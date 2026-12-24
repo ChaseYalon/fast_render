@@ -1,5 +1,5 @@
 use crate::interpreter::GraphBuilder;
-use crate::plan::Plan;
+use crate::plan::Op;
 use ffmpeg_next::Rational;
 #[test]
 fn project_setup() {
@@ -23,15 +23,10 @@ fn test1() {
     "#
         .to_string(),
     );
-    if let Plan::Output {
-        file,
-        input,
-        config,
-    } = &*o
-    {
+    if let Op::Output { file, config } = &o.op {
         assert!(*config == c);
         assert!(file == "temp.mp4");
-        assert!(matches!(**input, Plan::Pancake { .. }))
+        assert!(matches!(o.inputs[0].op, Op::Pancake))
     } else {
         panic!();
     }

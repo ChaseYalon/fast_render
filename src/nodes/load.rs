@@ -19,7 +19,8 @@ use std::collections::VecDeque;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime};
 
 /// An ffmpeg CUDA device wrapping our own context, so ffmpeg's frames live in memory our kernels
@@ -55,7 +56,7 @@ struct GpuDownload {
     u: CudaSlice<u8>,
     v: CudaSlice<u8>,
     /// decoded frames whose copies may still be running, oldest first
-    held: VecDeque<(CudaEvent, Video)>,
+    held: VecDeque<(Arc<CudaEvent>, Video)>,
 }
 
 /// Decoded frames held back from the decoder before waiting on the oldest copy.
@@ -69,14 +70,16 @@ struct Decoding {
     w: u32,
     h: u32,
     fps: Rational,
-    frames: u64,
     eof: bool,
     /// frames before this one are decoded but dropped (set by seek)
     skip_until: u64,
 }
-pub struct Load {
-    pub file_path: String,
-    pub hash: HashOutput,
+// the scaler is a raw SwsContext; each Decoding owns its own and only one thread uses it at a time
+unsafe impl Send for Decoding {}
+
+/// Everything that decodes a file. It lives on its own thread and fills a `Window`.
+struct Decoder {
+    file_path: String,
     state: Option<Decoding>,
     planes: Recycler,
     cuda_fn: CudaFunction,
@@ -86,15 +89,46 @@ pub struct Load {
     gpu: Option<GpuDownload>,
     // host buffers page-locked with cuMemHostRegister, so downloads into them are real DMA
     registered: Vec<usize>,
-    time: Timings,
-    /// the frame `decode` returns next
-    next: u64,
-    /// the last frame decoded, and its index
+    /// GPU buffers decoded frames are written into, the event recorded once each is filled, and the
+    /// mark count when each was first seen free
+    slots: Vec<(GpuFrame, Arc<CudaEvent>, Option<u64>)>,
+}
+
+/// Frames decoded ahead of the reader, shared between `Load` and its decode thread.
+struct Window {
+    /// index of the first frame in `frames`
+    from: u64,
+    frames: VecDeque<(Frame, Option<Arc<CudaEvent>>)>,
+    seek_to: Option<u64>,
+    eof: bool,
+    stop: bool,
+    /// how many marks the reader has recorded, the event re-recorded for each, and whether the
+    /// decoder is waiting on a new one
+    marks: u64,
+    mark: CudaEvent,
+    want_mark: bool,
+    decode_us: u64,
+}
+
+pub struct Load {
+    pub file_path: String,
+    pub hash: HashOutput,
+    /// fps and frame count, read from the header
+    info: Option<(Rational, u64)>,
+    /// moves to the decode thread the first time a frame is asked for
+    decoder: Option<Decoder>,
+    window: Arc<(Mutex<Window>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    stream: Arc<CudaStream>,
+    /// the last frame handed out, and its index
     last: Option<(u64, Frame)>,
+    time: Timings,
 }
 
 /// How far ahead a requested frame must be before seeking beats decoding forward to it.
 const SEEK_AFTER: u64 = 60;
+/// Frames the decode thread keeps ready ahead of the reader.
+const DECODE_AHEAD: usize = 8;
 /// Copies `rows` rows of `row_len` bytes from a frame plane, dropping stride padding.
 fn copy_plane(
     planes: &mut Recycler,
@@ -275,14 +309,15 @@ fn gpu_planes(
     return (y, u, v);
 }
 
+/// Copies a cuvid NV12 frame into `out`'s 4:2:2 planes, which nothing else may be holding.
 fn gpu_frame(
     cuda_fn: &CudaFunction,
     stream: &Arc<CudaStream>,
     g: &mut GpuDownload,
     f: &Video,
-    w: u32,
-    h: u32,
-) -> GpuFrame {
+    out: &mut GpuFrame,
+) {
+    let (w, h) = (out.width, out.height);
     let (wu, hu) = (w as usize, h as usize);
     let cw = (wu + 1) / 2;
     let raw = unsafe { &*f.as_ptr() };
@@ -292,19 +327,19 @@ fn gpu_frame(
     g.decoded.record(&g.decoder_stream).unwrap();
     stream.wait(&g.decoded).unwrap();
 
-    let mut u = unsafe { stream.alloc::<u8>(cw * hu) }.unwrap();
-    let mut v = unsafe { stream.alloc::<u8>(cw * hu) }.unwrap();
+    let y = Arc::get_mut(&mut out.y).expect("slot still in use");
+    let u = Arc::get_mut(&mut out.u).expect("slot still in use");
+    let v = Arc::get_mut(&mut out.v).expect("slot still in use");
     let (cw_i, h_i) = (cw as i32, h as i32);
     let mut b = stream.launch_builder(cuda_fn);
     b.arg(&uv_ptr)
         .arg(&uv_pitch)
         .arg(&cw_i)
         .arg(&h_i)
-        .arg(&mut u)
-        .arg(&mut v);
+        .arg(u)
+        .arg(v);
     unsafe { b.launch(LaunchConfig::for_num_elems((cw * hu) as u32)) }.unwrap();
 
-    let mut y = unsafe { stream.alloc::<u8>(wu * hu) }.unwrap();
     {
         let (y_dst, _sync) = y.device_ptr_mut(stream);
         let copy = sys::CUDA_MEMCPY2D {
@@ -327,14 +362,6 @@ fn gpu_frame(
         };
         check(unsafe { sys::cuMemcpy2DAsync_v2(&copy, stream.cu_stream()) });
     }
-    return GpuFrame {
-        width: w,
-        height: h,
-        y: Arc::new(y),
-        u: Arc::new(u),
-        v: Arc::new(v),
-        a: None,
-    };
 }
 
 /// Index and frame rate of the best video stream in `ictx`.
@@ -363,7 +390,7 @@ pub fn probe(path: &str) -> (Rational, u64) {
     return (fps, total_frames(&ictx, fps));
 }
 
-impl Load {
+impl Decoder {
     fn open(&self) -> Decoding {
         ffmpeg::init().unwrap();
 
@@ -401,7 +428,6 @@ impl Load {
             }
         };
         let (w, h) = (decoder.width(), decoder.height());
-        let frames = total_frames(&ictx, fps);
 
         return Decoding {
             ictx,
@@ -411,7 +437,6 @@ impl Load {
             w,
             h,
             fps,
-            frames,
             eof: false,
             skip_until: 0,
         };
@@ -441,30 +466,51 @@ impl Load {
         return (pts.max(0) as i128 * tb.numerator() as i128 * s.fps.numerator() as i128
             / (tb.denominator() as i128 * s.fps.denominator() as i128)) as u64;
     }
-    pub fn new(
-        path: &str,
-        cuda_fn: CudaFunction,
-        stream: Arc<CudaStream>,
-        output_on: Processor,
-    ) -> Load {
-        return Load {
-            file_path: path.to_string(),
-            hash: 0,
-            state: None,
-            planes: Recycler::default(),
-            cuda_fn,
-            pool: PinnedPool::new(stream.clone()),
-            output_on,
-            stream,
-            gpu: None,
-            registered: vec![],
-            time: Timings(0, 0),
-            next: 0,
-            last: None,
+    /// A slot to decode the next GPU frame into. A slot is free once nothing else holds it and the
+    /// reader has recorded a mark since that was first seen, so the reader's stream is done with it.
+    /// Must be called with the window locked, so no mark can land between the check and the stamp.
+    fn take_slot(&mut self, w: &mut Window) -> usize {
+        for (i, (f, _, seen)) in self.slots.iter_mut().enumerate() {
+            let free = Arc::strong_count(&f.y) == 1
+                && Arc::strong_count(&f.u) == 1
+                && Arc::strong_count(&f.v) == 1;
+            if !free {
+                *seen = None;
+                continue;
+            }
+            match *seen {
+                Some(m) if m < w.marks => {
+                    self.stream.wait(&w.mark).unwrap();
+                    *seen = None;
+                    return i;
+                }
+                Some(_) => {}
+                None => {
+                    *seen = Some(w.marks);
+                    w.want_mark = true;
+                }
+            }
+        }
+        let s = self.state.as_ref().unwrap();
+        let (luma, chroma) = (
+            s.w as usize * s.h as usize,
+            (s.w as usize + 1) / 2 * s.h as usize,
+        );
+        let slot = GpuFrame {
+            width: s.w,
+            height: s.h,
+            y: Arc::new(unsafe { self.stream.alloc::<u8>(luma) }.unwrap()),
+            u: Arc::new(unsafe { self.stream.alloc::<u8>(chroma) }.unwrap()),
+            v: Arc::new(unsafe { self.stream.alloc::<u8>(chroma) }.unwrap()),
+            a: None,
         };
+        let filled = Arc::new(self.stream.context().new_event(None).unwrap());
+        self.slots.push((slot, filled, None));
+        return self.slots.len() - 1;
     }
 }
-impl Drop for Load {
+
+impl Drop for Decoder {
     fn drop(&mut self) {
         if self.registered.is_empty() {
             return;
@@ -475,11 +521,116 @@ impl Drop for Load {
         }
     }
 }
-impl Load {
-    fn decode(&mut self) -> Option<Frame> {
-        if self.state.is_none() {
-            self.state = Some(self.open());
+
+/// The decode thread: keeps up to DECODE_AHEAD frames ready in the window, seeking when asked.
+fn decode_ahead(mut decoder: Decoder, window: Arc<(Mutex<Window>, Condvar)>) {
+    decoder.stream.context().bind_to_thread().unwrap();
+    decoder.state = Some(decoder.open());
+    let (lock, cv) = &*window;
+    loop {
+        let mut w = lock.lock().unwrap();
+        while !w.stop && w.seek_to.is_none() && (w.eof || w.frames.len() >= DECODE_AHEAD) {
+            w = cv.wait(w).unwrap();
         }
+        if w.stop {
+            return;
+        }
+        let seek = w.seek_to.take();
+        let slot = (decoder.output_on == Processor::Gpu).then(|| decoder.take_slot(&mut w));
+        drop(w);
+
+        let t0 = Instant::now();
+        if let Some(k) = seek {
+            decoder.seek(k);
+        }
+        let decoded = decoder.decode(slot);
+        // decode already recorded the slot's event for frames it wrote there; anything else is
+        // uploaded from the host here and needs it recorded after the upload
+        let uploaded = matches!(decoded, Some(Frame::Cpu(_)));
+        let decoded = decoded.map(|f| decoder.pool.to(f, decoder.output_on));
+        let ready = slot.map(|i| {
+            let filled = &decoder.slots[i].1;
+            if uploaded {
+                filled.record(&decoder.stream).unwrap();
+            }
+            return filled.clone();
+        });
+
+        let mut w = lock.lock().unwrap();
+        w.decode_us += t0.elapsed().as_micros() as u64;
+        // a seek came in while decoding, so this frame is from the old position
+        if w.seek_to.is_some() {
+            continue;
+        }
+        match decoded {
+            Some(f) => w.frames.push_back((f, ready)),
+            None => w.eof = true,
+        }
+        cv.notify_all();
+    }
+}
+
+impl Load {
+    pub fn new(
+        path: &str,
+        cuda_fn: CudaFunction,
+        stream: Arc<CudaStream>,
+        output_on: Processor,
+    ) -> Load {
+        let decode_stream = stream.context().new_stream().unwrap();
+        return Load {
+            file_path: path.to_string(),
+            hash: 0,
+            info: None,
+            decoder: Some(Decoder {
+                file_path: path.to_string(),
+                state: None,
+                planes: Recycler::default(),
+                cuda_fn,
+                pool: PinnedPool::new(decode_stream.clone()),
+                output_on,
+                stream: decode_stream,
+                gpu: None,
+                registered: vec![],
+                slots: vec![],
+            }),
+            window: Arc::new((
+                Mutex::new(Window {
+                    from: 0,
+                    frames: VecDeque::new(),
+                    seek_to: None,
+                    eof: false,
+                    stop: false,
+                    marks: 0,
+                    mark: stream.context().new_event(None).unwrap(),
+                    want_mark: false,
+                    decode_us: 0,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+            stream,
+            last: None,
+            time: Timings(0, 0),
+        };
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let (lock, cv) = &*self.window;
+        lock.lock().unwrap().stop = true;
+        cv.notify_all();
+        worker.join().unwrap();
+    }
+}
+
+impl Decoder {
+    /// The next frame, written into `slot` if it comes out of cuvid in GPU memory.
+    fn decode(&mut self, slot: Option<usize>) -> Option<Frame> {
         let s = self.state.as_mut().unwrap();
         let mut decoded = Video::empty();
         let mut packet = Packet::empty();
@@ -507,10 +658,13 @@ impl Load {
                         }
                     });
                 }
-                if nv12_on_gpu && self.output_on == Processor::Gpu {
+                if let (true, Some(slot)) = (nv12_on_gpu, slot) {
                     let g = self.gpu.as_mut().unwrap();
-                    let frame = gpu_frame(&self.cuda_fn, stream, g, &decoded, s.w, s.h);
-                    let done = stream.record_event(None).unwrap();
+                    let (out, filled, _) = &mut self.slots[slot];
+                    gpu_frame(&self.cuda_fn, stream, g, &decoded, out);
+                    let frame = out.clone();
+                    filled.record(stream).unwrap();
+                    let done = filled.clone();
                     // the decoder gets a frame back once its copy is done; only wait if too many pile up
                     g.held.push_back((done, decoded));
                     while g.held.front().is_some_and(|(e, _)| e.is_complete()) {
@@ -573,44 +727,75 @@ impl Load {
 }
 impl BlankNode for Load {
     fn fps(&mut self) -> Rational {
-        if self.state.is_none() {
+        if self.info.is_none() {
             let t0 = Instant::now();
-            self.state = Some(self.open());
+            self.info = Some(probe(&self.file_path));
             self.time.0 += t0.elapsed().as_micros() as u64;
         }
-        return self.state.as_ref().unwrap().fps;
+        return self.info.unwrap().0;
     }
     fn frame_count(&mut self) -> u64 {
         self.fps();
-        return self.state.as_ref().unwrap().frames;
+        return self.info.unwrap().1;
     }
-    /// Decodes forward to frame `k`, or seeks first if it is behind or far ahead. Asking for the
-    /// same frame again gives it again, and past the end of the file the last frame repeats.
+    /// Takes frame `k` from the decode window, waiting for the decode thread if it isn't there yet.
+    /// Asks the thread to seek if `k` is behind the window or far ahead of it. Asking for the same
+    /// frame again gives it again, and past the end of the file the last frame repeats.
     fn frame(&mut self, k: u64) -> Frame {
         if let Some((i, f)) = &self.last {
             if *i == k {
                 return f.clone();
             }
         }
-        let t0 = Instant::now();
-        if k < self.next || k > self.next + SEEK_AFTER {
-            self.seek(k);
-            self.next = k;
+        if let Some(decoder) = self.decoder.take() {
+            let window = self.window.clone();
+            self.worker = Some(thread::spawn(move || decode_ahead(decoder, window)));
         }
-        while self.next <= k {
-            let Some(f) = self.decode() else {
-                break;
-            };
-            let f = self.pool.to(f, self.output_on);
-            self.last = Some((self.next, f));
-            self.next += 1;
-        }
-        self.time.0 += t0.elapsed().as_micros() as u64;
         self.time.1 += 1;
-        return self.last.as_ref().expect("a source with no frames").1.clone();
+        let window = self.window.clone();
+        let (lock, cv) = &*window;
+        let mut w = lock.lock().unwrap();
+        // everything this stream has read from earlier frames is queued before this point
+        if w.want_mark {
+            w.mark.record(&self.stream).unwrap();
+            w.marks += 1;
+            w.want_mark = false;
+        }
+        if k < w.from || k > w.from + w.frames.len() as u64 + SEEK_AFTER {
+            w.frames.clear();
+            w.from = k;
+            w.seek_to = Some(k);
+            w.eof = false;
+            cv.notify_all();
+        }
+        loop {
+            while w.from < k && !w.frames.is_empty() {
+                let (old, _) = w.frames.pop_front().unwrap();
+                self.last = Some((w.from, old));
+                w.from += 1;
+                cv.notify_all();
+            }
+            if let Some((f, ready)) = w.frames.front() {
+                if let Some(ready) = ready {
+                    self.stream.wait(ready).unwrap();
+                }
+                self.last = Some((k, f.clone()));
+                return f.clone();
+            }
+            if w.eof {
+                return self
+                    .last
+                    .as_ref()
+                    .expect("a source with no frames")
+                    .1
+                    .clone();
+            }
+            w = cv.wait(w).unwrap();
+        }
     }
     fn time(&self) -> Timings {
-        return self.time.clone();
+        let decode_us = self.window.0.lock().unwrap().decode_us;
+        return Timings(self.time.0 + decode_us, self.time.1);
     }
     fn previous_nodes(&self) -> Vec<&Node> {
         return vec![];

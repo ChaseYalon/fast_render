@@ -4,9 +4,12 @@ use std::time::{Duration, Instant};
 use cudarc::driver::CudaContext;
 
 use crate::Kernels;
-use crate::nodes::transform::TransformConfig;
 use crate::nodes::{Node, Processor};
-use crate::plan::Plan;
+use crate::plan::{DevicePreference, NodeTraits, Op, Plan};
+///if A(B(x)) = B(A(X))
+fn are_swappable(a: &NodeTraits, b: &NodeTraits) -> bool {
+    return a.swaps_with.contains(&b.effect) && b.swaps_with.contains(&a.effect);
+}
 
 pub struct Rule {
     name: String,
@@ -32,10 +35,10 @@ impl Rule {
             None => plan.clone(),
         };
         // the rewritten node itself isn't matched again, only what's upstream of it
-        let old = plan.inputs();
+        let old = &plan.inputs;
         let new: Vec<Arc<Plan>> = old.iter().map(|i| self.walk(i, deadline, count)).collect();
-        if new.iter().zip(&old).all(|(n, o)| Arc::ptr_eq(n, o)) {
-            return plan.clone(); // nothing upstream changed, keep sharing it
+        if new.iter().zip(old).all(|(n, o)| Arc::ptr_eq(n, o)) {
+            return plan.clone();
         }
         return Arc::new(plan.with_inputs(new));
     }
@@ -49,327 +52,76 @@ impl Optimizer {
         let push_trim_earlier = Rule {
             name: "Push Trim Earlier".to_string(),
             apply: |plan| {
-                let Plan::Trim {
-                    input: x,
-                    start,
-                    end,
-                    ..
-                } = plan
-                else {
+                let Op::Trim { .. } = plan.op else {
                     return None;
                 };
-                if !matches!(
-                    **x,
-                    Plan::ColorChange { .. }
-                        | Plan::Transform { .. }
-                        | Plan::Crop { .. }
-                        | Plan::Blur { .. }
-                        | Plan::SaturationChange { .. }
-                ) {
+                let x = &plan.inputs[0];
+                let t = x.traits();
+                if !(t.frame_independent && !t.alters_frame_count && x.inputs.len() == 1) {
                     return None;
                 }
-                let trim = Arc::new(Plan::Trim {
-                    input: x.inputs()[0].clone(),
-                    start: *start,
-                    end: *end,
-                    expect_on: x.expects()[0],
-                    output_on: x.expects()[0],
-                });
-                return Some(Arc::new(x.with_inputs(vec![trim])));
+                let trim = Plan {
+                    op: plan.op.clone(),
+                    inputs: x.inputs.clone(),
+                    output_on: x.inputs[0].output_on,
+                };
+                return Some(Arc::new(x.with_inputs(vec![Arc::new(trim)])));
             },
         };
-        let condense_adjacent_transforms = Rule {
-            name: "Condense Adjacent Transforms".to_string(),
+        // X(...(Y(input))) -> XY(...(input)) when X's fuse can merge it with Y, stepping over
+        // nodes in between only if they can swap order with Y
+        let fuse_nodes = Rule {
+            name: "Fuse Nodes".to_string(),
             apply: |plan| {
-                // plan is the downstream transform; walk upstream looking for another one
-                let Plan::Transform { config: c1, .. } = plan else {
+                let fuse = plan.traits().fuse?;
+                if plan.inputs.len() != 1 {
                     return None;
-                };
-                let mut next = plan.inputs()[0].clone();
+                }
+                let mut next = plan.inputs[0].clone();
                 let mut skipped: Vec<Arc<Plan>> = vec![]; // nodes between the two, top first
                 loop {
-                    match &*next {
-                        Plan::Transform {
-                            input: base,
-                            config: c2,
-                            ..
-                        } => {
-                            let (mx, my) = c1.inverse_map(0.0, 0.0);
-                            let (sx, sy) = c2.inverse_map(mx, my);
-                            let new_config = TransformConfig {
-                                trans_x: -sx,
-                                trans_y: -sy,
-                                rot_x: 0.0,
-                                rot_y: 0.0,
-                                scale_x: 0.0,
-                                scale_y: 0.0,
-                                deg_of_rot: c1.deg_of_rot + c2.deg_of_rot,
-                                scale_factor: c1.scale_factor * c2.scale_factor,
-                            };
-                            // drop the upstream transform: re-stack the skipped nodes on its input
-                            let mut input = base.clone();
-                            for node in skipped.iter().rev() {
-                                input = Arc::new(node.with_inputs(vec![input]));
-                            }
-                            return Some(Arc::new(Plan::Transform {
-                                expect_on: input.output_on(),
-                                output_on: plan.output_on(),
-                                input,
-                                config: new_config,
-                            }));
+                    if let Some(merged) = fuse(plan, &next) {
+                        let partner = next.traits();
+                        if !skipped.iter().all(|s| are_swappable(&partner, &s.traits())) {
+                            return None;
                         }
-                        // safe to skip: frame-level only, or leaves the transform's
-                        // transparent-black fill (Y=16, UV=128) unchanged
-                        Plan::Trim { .. }
-                        | Plan::Split { .. }
-                        | Plan::FpsChange { .. }
-                        | Plan::SaturationChange { .. } => {}
-                        // brightening (> 0.5) turns the Y=16 fill grey
-                        Plan::ColorChange { strength, .. } if *strength <= 0.5 => {}
-                        _ => return None,
+                        // drop the upstream node: re-stack the skipped nodes on its input
+                        let mut input = next.inputs[0].clone();
+                        for node in skipped.iter().rev() {
+                            input = Arc::new(node.with_inputs(vec![input]));
+                        }
+                        return Some(Arc::new(Plan {
+                            op: merged,
+                            inputs: vec![input],
+                            output_on: plan.output_on,
+                        }));
                     }
-                    // every skippable node has exactly one input
-                    let upstream = next.inputs()[0].clone();
+                    if next.inputs.len() != 1 {
+                        return None;
+                    }
+                    let upstream = next.inputs[0].clone();
                     skipped.push(next);
                     next = upstream;
                 }
             },
         };
-        let condense_adjacent_sat_changes = Rule {
-            name: "Condense Adjacent Saturation Changes".to_string(),
+        let remove_no_ops = Rule {
+            name: "Remove No-ops".to_string(),
             apply: |plan| {
-                // plan is the downstream saturation change; walk upstream looking for another one
-                let Plan::SaturationChange { factor: f1, .. } = plan else {
-                    return None;
-                };
-                let mut next = plan.inputs()[0].clone();
-                let mut skipped: Vec<Arc<Plan>> = vec![]; // nodes between the two, top first
-                loop {
-                    match &*next {
-                        // c -> 128 + (c - 128) * f, so two of them multiply. Only exact when the
-                        // upstream one can't clamp (f2 <= 1): one merged pass never clamps in between.
-                        Plan::SaturationChange {
-                            input: base,
-                            factor: f2,
-                            ..
-                        } if *f2 <= 1.0 => {
-                            let new_factor = f1 * f2;
-                            let mut input = base.clone();
-                            for node in skipped.iter().rev() {
-                                input = Arc::new(node.with_inputs(vec![input]));
-                            }
-                            if new_factor == 1.0 {
-                                return Some(input); // they cancel out
-                            }
-                            return Some(Arc::new(Plan::SaturationChange {
-                                expect_on: input.output_on(),
-                                output_on: plan.output_on(),
-                                input,
-                                factor: new_factor,
-                            }));
-                        }
-                        Plan::Trim { .. }
-                        | Plan::Split { .. }
-                        | Plan::FpsChange { .. }
-                        | Plan::Transform { .. }
-                        | Plan::ColorChange { .. } => {}
-                        _ => return None,
-                    }
-                    // every skippable node has exactly one input
-                    let upstream = next.inputs()[0].clone();
-                    skipped.push(next);
-                    next = upstream;
-                }
-            },
-        };
-        let condense_adjacent_color_changes = Rule {
-            name: "Condense Adjacent Color Changes".to_string(),
-            apply: |plan| {
-                // plan is the downstream color change; walk upstream looking for another one
-                let Plan::ColorChange { strength: a1, .. } = plan else {
-                    return None;
-                };
-                let mut next = plan.inputs()[0].clone();
-                let mut skipped: Vec<Arc<Plan>> = vec![]; // nodes between the two, top first
-                loop {
-                    match &*next {
-                        Plan::ColorChange {
-                            input: base,
-                            strength: a2,
-                            ..
-                        } => {
-                            let new_strength = if *a1 <= 0.5 && *a2 <= 0.5 {
-                                2.0 * a1 * a2
-                            } else if *a1 >= 0.5 && *a2 >= 0.5 {
-                                let k = 1.0 - (1.0 - (2.0 * a1 - 1.0)) * (1.0 - (2.0 * a2 - 1.0));
-                                0.5 + k / 2.0
-                            } else {
-                                return None;
-                            };
-                            let mut input = base.clone();
-                            for node in skipped.iter().rev() {
-                                input = Arc::new(node.with_inputs(vec![input]));
-                            }
-                            if new_strength == 0.5 {
-                                return Some(input); // no-op
-                            }
-                            return Some(Arc::new(Plan::ColorChange {
-                                expect_on: input.output_on(),
-                                output_on: plan.output_on(),
-                                input,
-                                strength: new_strength,
-                            }));
-                        }
-                        Plan::Trim { .. } | Plan::Split { .. } | Plan::FpsChange { .. } => {}
-                        Plan::SaturationChange { factor, .. } if *factor <= 1.0 => {}
-                        Plan::Transform { .. } if *a1 <= 0.5 => {}
-                        _ => return None,
-                    }
-                    let upstream = next.inputs()[0].clone();
-                    skipped.push(next);
-                    next = upstream;
-                }
-            },
-        };
-        let condense_adjacent_trims = Rule {
-            name: "Condense Adjacent Trims".to_string(),
-            apply: |plan| {
-                let Plan::Trim {
-                    input,
-                    start: s1,
-                    end: e1,
-                    ..
-                } = plan
-                else {
-                    return None;
-                };
-                let Plan::Trim {
-                    input: base,
-                    start: s2,
-                    end: e2,
-                    ..
-                } = &**input
-                else {
-                    return None;
-                };
-                // seconds -> frames is floored, which only adds up exactly at a whole-number fps
-                if base.fps().denominator() != 1 {
+                let does_nothing = plan.traits().does_nothing?;
+                if !does_nothing(&plan.op) || plan.inputs.len() != 1 {
                     return None;
                 }
-                // the outer trim is relative to where the inner one starts
-                let start = s2 + s1;
-                let end = (s2 + e1).min(*e2);
-                if start >= end {
-                    return None; // empty, which a Trim can't represent
+                let input = plan.inputs[0].clone();
+                // whoever read this node expects frames on its output device
+                if input.output_on == plan.output_on {
+                    return Some(input);
                 }
-                return Some(Arc::new(Plan::Trim {
-                    input: base.clone(),
-                    start,
-                    end,
-                    expect_on: input.expects()[0],
-                    output_on: plan.output_on(),
-                }));
-            },
-        };
-        let condense_adjacent_fps_changes = Rule {
-            name: "Condense Adjacent Fps Changes".to_string(),
-            apply: |plan| {
-                let Plan::FpsChange {
-                    input,
-                    target: outer,
-                    ..
-                } = plan
-                else {
-                    return None;
-                };
-                let Plan::FpsChange {
-                    input: base,
-                    target: inner,
-                    ..
-                } = &**input
-                else {
-                    return None;
-                };
-                let num = inner.numerator() as i64 * outer.denominator() as i64;
-                let den = inner.denominator() as i64 * outer.numerator() as i64;
-                if num % den != 0 {
-                    return None;
-                }
-                return Some(Arc::new(Plan::FpsChange {
-                    input: base.clone(),
-                    target: *outer,
-                    expect_on: input.expects()[0],
-                    output_on: plan.output_on(),
-                }));
-            },
-        };
-        let condense_adjacent_crops = Rule {
-            name: "Condense Adjacent Crops".to_string(),
-            apply: |plan| {
-                let Plan::Crop {
-                    left_x: lx1,
-                    left_y: ly1,
-                    right_x: rx1,
-                    right_y: ry1,
-                    ..
-                } = plan
-                else {
-                    return None;
-                };
-                let mut next = plan.inputs()[0].clone();
-                let mut skipped: Vec<Arc<Plan>> = vec![]; // nodes between the two, top first
-                loop {
-                    match &*next {
-                        Plan::Crop {
-                            input: base,
-                            left_x: lx2,
-                            left_y: ly2,
-                            right_x: rx2,
-                            right_y: ry2,
-                            ..
-                        } => {
-                            let (left_x, left_y) = (*lx1.max(lx2), *ly1.max(ly2));
-                            let (right_x, right_y) = (*rx1.min(rx2), *ry1.min(ry2));
-                            if left_x >= right_x || left_y >= right_y {
-                                return None; // empty, which a Crop can't represent
-                            }
-                            let mut input = base.clone();
-                            for node in skipped.iter().rev() {
-                                input = Arc::new(node.with_inputs(vec![input]));
-                            }
-                            return Some(Arc::new(Plan::Crop {
-                                expect_on: input.output_on(),
-                                output_on: plan.output_on(),
-                                input,
-                                left_x,
-                                left_y,
-                                right_x,
-                                right_y,
-                            }));
-                        }
-                        Plan::Trim { .. }
-                        | Plan::Split { .. }
-                        | Plan::FpsChange { .. }
-                        | Plan::ColorChange { .. }
-                        | Plan::SaturationChange { .. } => {}
-                        _ => return None,
-                    }
-                    let upstream = next.inputs()[0].clone();
-                    skipped.push(next);
-                    next = upstream;
-                }
+                return Some(Arc::new(input.with_output_on(plan.output_on)));
             },
         };
         return Optimizer {
-            rules: vec![
-                push_trim_earlier,
-                condense_adjacent_transforms,
-                condense_adjacent_sat_changes,
-                condense_adjacent_color_changes,
-                condense_adjacent_trims,
-                condense_adjacent_fps_changes,
-                condense_adjacent_crops,
-            ],
+            rules: vec![push_trim_earlier, fuse_nodes, remove_no_ops],
         };
     }
 
@@ -409,42 +161,26 @@ impl Optimizer {
                 //always jumps to GPU regardless of where it came in
                 let on_gpu = |node: &Plan| {
                     matches!(
-                        node,
-                        Plan::Load { .. }
-                            | Plan::ColorChange { .. }
-                            | Plan::Transform { .. }
-                            | Plan::Crop { .. }
-                            | Plan::Pancake { .. }
-                            | Plan::Blur { .. }
-                            | Plan::SaturationChange { .. }
-                            | Plan::Transition { .. }
+                        node.traits().device_preference,
+                        DevicePreference::GpuOnly | DevicePreference::PrefersGpu
                     )
                 };
                 //does not need PCIe transfer regardless of if it came in on GPU or CPU and regardless of if it needs outputting on CPU or GPU
-                let transparent = |node: &Plan| {
-                    matches!(
-                        node,
-                        Plan::Trim { .. }
-                            | Plan::Split { .. }
-                            | Plan::FpsChange { .. }
-                            | Plan::Concat { .. }
-                    )
-                };
+                let transparent =
+                    |node: &Plan| node.traits().device_preference == DevicePreference::Agnostic;
                 let base = plan;
-                let is_output = matches!(base, Plan::Output { .. });
+                let is_output = matches!(base.op, Op::Output { .. });
                 if !(transparent(base) || on_gpu(base) || is_output) {
                     return None;
                 }
                 let mut changed = false;
-                let mut expects = base.expects();
                 let mut new_inputs = vec![];
-                for (i, input) in base.inputs().into_iter().enumerate() {
+                for input in &base.inputs {
                     let want_gpu = is_output
                         || on_gpu(input)
-                        || (transparent(input) && base.output_on() == Processor::Gpu);
-                    if want_gpu && input.output_on() != Processor::Gpu {
+                        || (transparent(input) && base.output_on == Processor::Gpu);
+                    if want_gpu && input.output_on != Processor::Gpu {
                         new_inputs.push(Arc::new(input.with_output_on(Processor::Gpu)));
-                        expects[i] = Processor::Gpu;
                         changed = true;
                     } else {
                         new_inputs.push(input.clone());
@@ -453,7 +189,7 @@ impl Optimizer {
                 if !changed {
                     return None;
                 }
-                return Some(Arc::new(base.with_inputs(new_inputs).with_expects(expects)));
+                return Some(Arc::new(base.with_inputs(new_inputs)));
             },
         };
         let old_cost = plan.cost(temp_megapixels);

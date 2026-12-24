@@ -5,12 +5,11 @@ use ffmpeg_next::Rational;
 use crate::{
     interpreter::parser::{AST, Expr, Operation},
     nodes::{
-        Processor,
         split::Side,
         transform::TransformConfig,
         transition::{TransitionKind, WipeDirection},
     },
-    plan::Plan,
+    plan::{Op, Plan},
     project::ProjectConfig,
 };
 pub struct Interpreter {
@@ -94,13 +93,13 @@ impl Interpreter {
                     "second" => Side::Second,
                     _ => unreachable!(),
                 };
-                Arc::new(Plan::Split {
-                    input: self.run_expr(p["input"].clone(), project),
-                    at: self.run_value(p["at"].clone(), project) as f64,
-                    side,
-                    expect_on: Processor::Cpu,
-                    output_on: Processor::Cpu,
-                })
+                Arc::new(Plan::new(
+                    Op::Split {
+                        at: self.run_value(p["at"].clone(), project) as f64,
+                        side,
+                    },
+                    vec![self.run_expr(p["input"].clone(), project)],
+                ))
             }
             Expr::Node(name, p) => {
                 let num = |k: &str| self.run_value(p[k].clone(), project);
@@ -112,61 +111,40 @@ impl Interpreter {
                         };
                         Plan::load(file)
                     }
-                    "TRIM" => Plan::Trim {
-                        input: node("input"),
-                        start: num("start") as usize,
-                        end: num("end") as usize,
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "CONCAT" => Plan::Concat {
-                        inputs: (1..=p.len()).map(|i| node(&format!("input{i}"))).collect(),
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "CROP" => Plan::Crop {
-                        input: node("input"),
-                        left_x: num("left_x") as usize,
-                        left_y: num("left_y") as usize,
-                        right_x: num("right_x") as usize,
-                        right_y: num("right_y") as usize,
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "FPS_CHANGE" => Plan::FpsChange {
-                        input: node("input"),
-                        target: Rational(num("new_fps") as i32, 1),
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "COLOR_CHANGE" => Plan::ColorChange {
-                        input: node("input"),
-                        strength: num("strength"),
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "BLUR" => Plan::Blur {
-                        input: node("input"),
-                        sigma: num("sigma"),
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "SATURATION_CHANGE" => Plan::SaturationChange {
-                        input: node("input"),
-                        factor: num("factor"),
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "PANCAKE" => Plan::Pancake {
-                        bottom: node("bottom"),
-                        top: node("top"),
-                        expect_bottom_on: Processor::Cpu,
-                        expect_top_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
-                    "TRANSFORM" => Plan::Transform {
-                        input: node("input"),
-                        config: TransformConfig {
+                    "TRIM" => Plan::new(
+                        Op::Trim {
+                            start: num("start") as usize,
+                            end: num("end") as usize,
+                        },
+                        vec![node("input")],
+                    ),
+                    "CONCAT" => Plan::new(
+                        Op::Concat,
+                        (1..=p.len()).map(|i| node(&format!("input{i}"))).collect(),
+                    ),
+                    "CROP" => Plan::new(
+                        Op::Crop {
+                            lx: num("left_x") as usize,
+                            ly: num("left_y") as usize,
+                            rx: num("right_x") as usize,
+                            ry: num("right_y") as usize,
+                        },
+                        vec![node("input")],
+                    ),
+                    "FPS_CHANGE" => Plan::new(
+                        Op::FpsChange(Rational(num("new_fps") as i32, 1)),
+                        vec![node("input")],
+                    ),
+                    "COLOR_CHANGE" => {
+                        Plan::new(Op::ColorChange(num("strength")), vec![node("input")])
+                    }
+                    "BLUR" => Plan::new(Op::Blur(num("sigma")), vec![node("input")]),
+                    "SATURATION_CHANGE" => {
+                        Plan::new(Op::SaturationChange(num("factor")), vec![node("input")])
+                    }
+                    "PANCAKE" => Plan::new(Op::Pancake, vec![node("bottom"), node("top")]),
+                    "TRANSFORM" => Plan::new(
+                        Op::Transform(TransformConfig {
                             trans_x: num("trans_x"),
                             trans_y: num("trans_y"),
                             rot_x: num("rot_x"),
@@ -175,15 +153,14 @@ impl Interpreter {
                             scale_x: num("scale_x"),
                             scale_y: num("scale_y"),
                             scale_factor: num("scale_factor"),
-                        },
-                        expect_on: Processor::Cpu,
-                        output_on: Processor::Cpu,
-                    },
+                        }),
+                        vec![node("input")],
+                    ),
                     "TRANSITION" => {
                         let Expr::BuiltIn(kind) = &p["kind"] else {
                             unreachable!()
                         };
-                        let kind = match kind.as_str() {
+                        let kind = match kind.as_str() {//TODO: no hard coding this stuff
                             "CROSSFADE" => TransitionKind::Crossfade,
                             "DIP_TO_BLACK" => TransitionKind::DipToBlack,
                             "WIPE_LEFT_TO_RIGHT" => {
@@ -194,15 +171,13 @@ impl Interpreter {
                             }
                             _ => unreachable!(),
                         };
-                        Plan::Transition {
-                            a: node("a"),
-                            b: node("b"),
-                            kind,
-                            seconds: num("seconds") as usize,
-                            expect_a_on: Processor::Cpu,
-                            expect_b_on: Processor::Cpu,
-                            output_on: Processor::Cpu,
-                        }
+                        Plan::new(
+                            Op::Transition {
+                                kind,
+                                seconds: num("seconds") as usize,
+                            },
+                            vec![node("a"), node("b")],
+                        )
                     }
                     _ => unreachable!(),
                 })
@@ -241,11 +216,12 @@ impl Interpreter {
             })
             .expect("no OUTPUT(file=..., input=...); line found");
 
-        self.graph_root = Some(Arc::new(Plan::Output {
-            file,
-            input: self.run_expr(input.clone(), project_config),
-            config: project_config,
-            expect_on: Processor::Cpu,
-        }));
+        self.graph_root = Some(Arc::new(Plan::new(
+            Op::Output {
+                file,
+                config: project_config,
+            },
+            vec![self.run_expr(input.clone(), project_config)],
+        )));
     }
 }

@@ -3,9 +3,12 @@ use crate::nodes::{
     BlankNode, CpuFrame, Frame, HashOutput, Node, PinnedPool, Processor, node::Timings,
 };
 use crate::project::ProjectConfig;
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys};
+use cudarc::driver::{
+    CudaEvent, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys,
+};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Instant;
 
 use ffmpeg::{
@@ -14,14 +17,55 @@ use ffmpeg::{
 };
 use ffmpeg_next as ffmpeg;
 
+/// Frames that can wait between the graph and the encoder.
+const ENCODE_AHEAD: usize = 4;
+
+#[derive(Clone, Copy)]
+pub struct EncodeSettings {
+    pub quality: u8,
+    pub b_frames: u8,
+}
+
+#[derive(Clone, Copy)]
+pub enum EncoderType {
+    Nvenc,
+    X264,
+}
+
+impl EncodeSettings {
+    pub fn encoder_options(&self, encoder: EncoderType) -> (&'static str, Dictionary<'static>) {
+        let mut opts = Dictionary::new();
+        opts.set("bf", &self.b_frames.to_string());
+        match encoder {
+            EncoderType::Nvenc => {
+                opts.set("preset", "p5");
+                opts.set("tune", "hq");
+                opts.set("rc", "vbr");
+                opts.set("cq", &self.quality.to_string());
+                opts.set("b", "0");
+                opts.set("spatial-aq", "1");
+                return ("h264_nvenc", opts);
+            }
+            EncoderType::X264 => {
+                opts.set("preset", "medium");
+                opts.set("crf", &self.quality.to_string());
+                return ("libx264", opts);
+            }
+        }
+    }
+}
+
 pub struct Output {
     pub(crate) output_file_name: String,
     pub(crate) input_node: Box<Node>,
     hash: HashOutput,
     pub(crate) config: ProjectConfig,
+    settings: EncodeSettings,
     cuda_fn: CudaFunction,
+    /// the graph's stream
     stream: Arc<CudaStream>,
-    pool: PinnedPool,
+    encode_stream: Arc<CudaStream>,
+    encode_pool: PinnedPool,
     expect_on: Processor,
     time: Timings,
     /// (every n frames, probe); its time is excluded from Output's own
@@ -193,14 +237,17 @@ fn write_420(f: &CpuFrame, dst: &mut Video) {
 }
 
 fn open_encoder(
-    codec: ffmpeg::Codec,
+    kind: EncoderType,
+    settings: &EncodeSettings,
     w: u32,
     h: u32,
     fps: Rational,
     global_header: bool,
     // a pool of CUDA frames to encode from; without one the encoder takes YUV420P from host memory
     hw_frames: Option<*mut ffi::AVBufferRef>,
-) -> Result<encoder::video::Encoder, ffmpeg::Error> {
+) -> Result<(ffmpeg::Codec, encoder::video::Encoder), ffmpeg::Error> {
+    let (name, opts) = settings.encoder_options(kind);
+    let codec = encoder::find_by_name(name).ok_or(ffmpeg::Error::EncoderNotFound)?;
     let mut enc = codec::context::Context::new_with_codec(codec)
         .encoder()
         .video()?;
@@ -218,198 +265,206 @@ fn open_encoder(
     if global_header {
         enc.set_flags(codec::Flags::GLOBAL_HEADER);
     }
+    return Ok((codec, enc.open_as_with(codec, opts)?));
+}
 
-    let mut opts = Dictionary::new();
-    if codec.name().ends_with("_nvenc") {
-        opts.set("preset", "p5"); // p1 (fastest) .. p7 (best quality)
-        opts.set("tune", "hq");
-        opts.set("rc", "vbr");
-        opts.set("cq", "19"); // NVENC's stand-in for crf
-        opts.set("b", "0"); // without this, cq is capped by a default bitrate
-        opts.set("bf", "2");
-        opts.set("spatial-aq", "1");
-    } else {
-        opts.set("preset", "medium");
-        opts.set("crf", "18");
+fn drain(
+    enc: &mut encoder::video::Encoder,
+    octx: &mut format::context::Output,
+    enc_tb: Rational,
+    stream_tb: Rational,
+) {
+    let mut packet = Packet::empty();
+    while enc.receive_packet(&mut packet).is_ok() {
+        packet.set_stream(0);
+        packet.rescale_ts(enc_tb, stream_tb);
+        packet.write_interleaved(octx).unwrap();
     }
-    return enc.open_as_with(codec, opts);
 }
 
 impl Output {
+    /// Pulls frames through the graph on this thread and hands them to an encode thread, which
+    /// converts and encodes them while the graph works on the next ones.
     pub fn run(&mut self) {
-        let t0 = Instant::now();
-        let mut input_us = 0;
         ffmpeg::init().unwrap();
         let fps = self.config.fps;
-        let t1 = Instant::now();
-        let input_fps = self.input_node.fps();
-        input_us += t1.elapsed().as_micros() as u64;
         assert_eq!(
-            input_fps, fps,
+            self.input_node.fps(),
+            fps,
             "the input's fps doesn't match the project's fps"
         );
-
         let (w, h) = (self.config.width, self.config.height);
         assert!(w % 2 == 0 && h % 2 == 0, "the project size must be even");
-        #[cfg(feature = "instrument")]
-        let t = Instant::now();
-        let t1 = Instant::now();
         let total = self.input_node.frame_count();
         assert!(total > 0, "no frames");
-        let first = self.input_node.frame(0);
-        input_us += t1.elapsed().as_micros() as u64;
-        #[cfg(feature = "instrument")]
-        {
-            self.times.0 += t.elapsed().as_nanos();
-        }
 
-        let mut octx = format::output(&self.output_file_name).unwrap();
-        let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+        let (tx, rx) = mpsc::sync_channel::<(Frame, CudaEvent)>(ENCODE_AHEAD);
+        // events come back once the encode stream has waited on them, so a few cover the whole run
+        let (spare_tx, spare_rx) = mpsc::channel::<CudaEvent>();
+        let file = &self.output_file_name;
+        let (settings, to_nv12, expect_on) = (&self.settings, &self.cuda_fn, self.expect_on);
+        let (encode_stream, encode_pool) = (&self.encode_stream, &mut self.encode_pool);
+        let (input, stream) = (&mut self.input_node, &self.stream);
+        let (probe, probe_samples) = (&mut self.probe, &mut self.probe_samples);
 
-        let time_base = fps.invert();
-        // NVENC fed straight from GPU memory if we can, otherwise any H.264 encoder fed from the host
-        let mut gpu = None;
-        let on_gpu = encoder::find_by_name("h264_nvenc")
-            .filter(|_| self.expect_on == Processor::Gpu)
-            .and_then(|c| {
-                let g = GpuEncode::new(&self.stream, w, h)?;
-                let e = open_encoder(c, w, h, fps, global_header, Some(g.frames)).ok()?;
-                gpu = Some(g);
-                Some((c, e))
+        let (own_us, _pull_ns, _convert_ns, _encode_ns) = thread::scope(|s| {
+            let encoding = s.spawn(move || {
+                encode_stream.context().bind_to_thread().unwrap();
+                let t0 = Instant::now();
+                let mut waiting_us = 0;
+                let mut octx = format::output(file).unwrap();
+                let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+                let time_base = fps.invert();
+
+                // NVENC fed straight from GPU memory if we can, otherwise an encoder fed from the host
+                let mut gpu = None;
+                let on_gpu = (expect_on == Processor::Gpu)
+                    .then(|| GpuEncode::new(encode_stream, w, h))
+                    .flatten()
+                    .and_then(|g| {
+                        let opened = open_encoder(
+                            EncoderType::Nvenc,
+                            settings,
+                            w,
+                            h,
+                            fps,
+                            global_header,
+                            Some(g.frames),
+                        )
+                        .ok()?;
+                        gpu = Some(g);
+                        return Some(opened);
+                    });
+                let (codec, mut enc) = match on_gpu {
+                    Some(opened) => opened,
+                    None => [EncoderType::Nvenc, EncoderType::X264]
+                        .into_iter()
+                        .find_map(|kind| {
+                            open_encoder(kind, settings, w, h, fps, global_header, None).ok()
+                        })
+                        .expect("no H.264 encoder"),
+                };
+
+                let mut ost = octx.add_stream(codec).unwrap();
+                ost.set_parameters(&enc);
+                octx.write_header().unwrap();
+                // The muxer may change the stream time base during write_header, so read it afterwards
+                let stream_tb = octx.stream(0).unwrap().time_base();
+
+                // the host path's encoder input frame, reused for every frame
+                let mut yuv420 = match gpu {
+                    Some(_) => Video::empty(),
+                    None => Video::new(Pixel::YUV420P, w, h),
+                };
+                let (mut convert_ns, mut encode_ns) = (0, 0);
+                let mut i = 0;
+                loop {
+                    let t = Instant::now();
+                    let Ok((frame, ready)) = rx.recv() else {
+                        break;
+                    };
+                    waiting_us += t.elapsed().as_micros() as u64;
+                    let t = Instant::now();
+                    encode_stream.wait(&ready).unwrap();
+                    let _ = spare_tx.send(ready);
+                    let mut on_gpu;
+                    let to_send = match gpu.as_mut() {
+                        Some(g) => {
+                            on_gpu = g.write(to_nv12, encode_stream, &frame);
+                            &mut on_gpu
+                        }
+                        None => {
+                            let frame = flatten(encode_pool.to_cpu(frame));
+                            // the encoder may still hold a reference to last frame's buffers; if so this gives us fresh ones
+                            unsafe {
+                                assert!(ffi::av_frame_make_writable(yuv420.as_mut_ptr()) >= 0);
+                            }
+                            write_420(&frame, &mut yuv420);
+                            &mut yuv420
+                        }
+                    };
+                    convert_ns += t.elapsed().as_nanos();
+                    to_send.set_pts(Some(i));
+                    let t = Instant::now();
+                    enc.send_frame(to_send).unwrap();
+                    drain(&mut enc, &mut octx, time_base, stream_tb);
+                    encode_ns += t.elapsed().as_nanos();
+                    i += 1;
+                }
+
+                // the encoder flushes the frames it is still holding (B-frames, lookahead) here
+                let t = Instant::now();
+                enc.send_eof().unwrap();
+                drain(&mut enc, &mut octx, time_base, stream_tb);
+                octx.write_trailer().unwrap();
+                encode_ns += t.elapsed().as_nanos();
+                let own_us = (t0.elapsed().as_micros() as u64).saturating_sub(waiting_us);
+                return (own_us, convert_ns, encode_ns);
             });
-        let (codec, mut enc) = match on_gpu {
-            Some(opened) => opened,
-            None => ["h264_nvenc", "libx264"]
-                .into_iter()
-                .filter_map(encoder::find_by_name)
-                .chain(encoder::find(codec::Id::H264))
-                .find_map(|c| {
-                    open_encoder(c, w, h, fps, global_header, None)
-                        .ok()
-                        .map(|e| (c, e))
-                })
-                .ok_or(ffmpeg::Error::EncoderNotFound)
-                .unwrap(),
-        };
 
-        let mut ost = octx.add_stream(codec).unwrap();
-        ost.set_parameters(&enc);
-        octx.write_header().unwrap();
-
-        // The muxer may change the stream time base during write_header, so read it afterwards
-        let stream_tb = octx.stream(0).unwrap().time_base();
-
-        // the host path's encoder input frame, reused for every frame
-        let mut yuv420 = match gpu {
-            Some(_) => Video::empty(),
-            None => Video::new(Pixel::YUV420P, w, h),
-        };
-
-        let mut next = Some(first);
-        let mut i = 0;
-        while let Some(frame) = next {
-            assert!(
-                frame.width() == w && frame.height() == h,
-                "frame {} is {}x{} but the project is {}x{}",
-                i,
-                frame.width(),
-                frame.height(),
-                w,
-                h
-            );
-            #[cfg(feature = "instrument")]
-            let t = Instant::now();
-            let mut on_gpu;
-            let to_send = match gpu.as_mut() {
-                Some(g) => {
-                    on_gpu = g.write(&self.cuda_fn, &self.stream, &frame);
-                    &mut on_gpu
+            let mut pull_ns = 0;
+            for k in 0..total {
+                let t = Instant::now();
+                let frame = input.frame(k);
+                let ready = match spare_rx.try_recv() {
+                    Ok(e) => e,
+                    Err(_) => stream.context().new_event(None).unwrap(),
+                };
+                ready.record(stream).unwrap();
+                pull_ns += t.elapsed().as_nanos();
+                assert!(
+                    frame.width() == w && frame.height() == h,
+                    "frame {} is {}x{} but the project is {}x{}",
+                    k,
+                    frame.width(),
+                    frame.height(),
+                    w,
+                    h
+                );
+                // the encode thread hung up, so it panicked; join below reports why
+                if tx.send((frame, ready)).is_err() {
+                    break;
                 }
-                None => {
-                    let frame = flatten(self.pool.to_cpu(frame));
-                    // the encoder may still hold a reference to last frame's buffers; if so this gives us fresh ones
-                    unsafe {
-                        assert!(ffi::av_frame_make_writable(yuv420.as_mut_ptr()) >= 0);
+                if let Some((every, sample)) = probe.as_mut() {
+                    if (k + 1) % *every as u64 == 0 {
+                        probe_samples.push(sample());
                     }
-                    write_420(&frame, &mut yuv420);
-                    &mut yuv420
-                }
-            };
-            #[cfg(feature = "instrument")]
-            {
-                self.times.1 += t.elapsed().as_nanos();
-            }
-            to_send.set_pts(Some(i as i64));
-            #[cfg(feature = "instrument")]
-            let t = Instant::now();
-            enc.send_frame(to_send).unwrap();
-            self.drain(&mut enc, &mut octx, time_base, stream_tb);
-            #[cfg(feature = "instrument")]
-            {
-                self.times.2 += t.elapsed().as_nanos();
-            }
-            i += 1;
-            if let Some((every, probe)) = self.probe.as_mut() {
-                if i % *every == 0 {
-                    let t1 = Instant::now();
-                    self.probe_samples.push(probe());
-                    input_us += t1.elapsed().as_micros() as u64;
                 }
             }
-            #[cfg(feature = "instrument")]
-            let t = Instant::now();
-            let t1 = Instant::now();
-            next = (i < total as u32).then(|| self.input_node.frame(i as u64));
-            input_us += t1.elapsed().as_micros() as u64;
-            #[cfg(feature = "instrument")]
-            {
-                self.times.0 += t.elapsed().as_nanos();
-            }
-        }
+            drop(tx);
+            let (own_us, convert_ns, encode_ns) = encoding.join().unwrap();
+            return (own_us, pull_ns, convert_ns, encode_ns);
+        });
 
-        // the encoder flushes the frames it is still holding (B-frames, lookahead) here
-        #[cfg(feature = "instrument")]
-        let t = Instant::now();
-        enc.send_eof().unwrap();
-        self.drain(&mut enc, &mut octx, time_base, stream_tb);
-        octx.write_trailer().unwrap();
         #[cfg(feature = "instrument")]
         {
-            self.times.2 += t.elapsed().as_nanos();
+            self.times.0 += _pull_ns;
+            self.times.1 += _convert_ns;
+            self.times.2 += _encode_ns;
         }
-        self.time.0 += (t0.elapsed().as_micros() as u64).saturating_sub(input_us);
-        self.time.1 += i;
+        self.time.0 += own_us;
+        self.time.1 += total as u32;
     }
 
-    fn drain(
-        &self,
-        enc: &mut encoder::video::Encoder,
-        octx: &mut format::context::Output,
-        enc_tb: Rational,
-        stream_tb: Rational,
-    ) {
-        let mut packet = Packet::empty();
-        while enc.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(0);
-            packet.rescale_ts(enc_tb, stream_tb);
-            packet.write_interleaved(octx).unwrap();
-        }
-    }
     pub fn new(
         output_file_name: &str,
         input_node: Node,
         config: ProjectConfig,
+        settings: EncodeSettings,
         cuda_fn: CudaFunction,
         stream: Arc<CudaStream>,
         expect_on: Processor,
     ) -> Output {
+        let encode_stream = stream.context().new_stream().unwrap();
         return Output {
             output_file_name: output_file_name.to_string(),
             input_node: Box::new(input_node),
             hash: 0,
             config,
+            settings,
             cuda_fn,
-            pool: PinnedPool::new(stream.clone()),
+            encode_pool: PinnedPool::new(encode_stream.clone()),
+            encode_stream,
             expect_on,
             stream,
             time: Timings(0, 0),

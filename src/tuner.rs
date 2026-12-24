@@ -27,13 +27,13 @@ const GPU_NODES: [&str; 6] = [
     "pancake",
     "transition",
 ];
-
+//this code = poopy
 /// Every node of the rendered graph `n`, next to the plan node `p` it was built from. The cost
 /// model reads the plan; the measured time comes from the node.
 fn all_nodes<'a>(p: &'a Plan, n: &'a Node, out: &mut Vec<(&'a Plan, &'a Node)>) {
     out.push((p, n));
     // a Split that never pulled a frame shows no input, so its subtree is left out, as before
-    for (pi, ni) in p.inputs().into_iter().zip(n.previous_nodes()) {
+    for (pi, ni) in p.inputs.iter().zip(n.previous_nodes()) {
         all_nodes(pi, ni, out);
     }
 }
